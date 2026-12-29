@@ -14,6 +14,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.LruCache
 import android.util.Size
+import android.webkit.MimeTypeMap
 import com.redmola.calchider.security.CryptoManager
 import com.redmola.calchider.util.ImageUtils
 import kotlinx.coroutines.Dispatchers
@@ -164,20 +165,25 @@ class VaultRepository private constructor(private val app: Application) {
 
     // endregion
 
-    suspend fun importUri(uri: Uri, folderId: String?): Result<VaultItem> = withContext(Dispatchers.IO) {
-        runCatching { importUriInternal(uri, folderId) }
+    suspend fun importUri(
+        uri: Uri,
+        folderId: String?,
+        onProgress: ((copiedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): Result<VaultItem> = withContext(Dispatchers.IO) {
+        runCatching { importUriInternal(uri, folderId, onProgress) }
     }
 
-    private suspend fun importUriInternal(uri: Uri, folderId: String?): VaultItem {
+    private suspend fun importUriInternal(
+        uri: Uri,
+        folderId: String?,
+        onProgress: ((Long, Long) -> Unit)?
+    ): VaultItem {
         val resolver = app.contentResolver
-        val displayName = queryDisplayName(uri)
-        val mimeType = resolver.getType(uri) ?: guessMimeType(displayName)
-            ?: throw IOException("지원하지 않는 파일 형식입니다")
+        val (displayName, declaredSize) = queryNameAndSize(uri)
+        val mimeType = resolver.getType(uri) ?: guessMimeType(displayName) ?: "application/octet-stream"
         val isVideo = mimeType.startsWith("video/")
-        if (!isVideo && !mimeType.startsWith("image/")) {
-            throw IOException("사진과 동영상만 추가할 수 있습니다")
-        }
-        val safeName = sanitizeName(displayName ?: defaultName(isVideo, mimeType))
+        val isImage = mimeType.startsWith("image/")
+        val safeName = sanitizeName(displayName ?: defaultName(isVideo, isImage, mimeType))
         val id = UUID.randomUUID().toString()
         vaultDir.mkdirs()
         val partialFile = File(vaultDir, "$id.part")
@@ -185,10 +191,14 @@ class VaultRepository private constructor(private val app: Application) {
         val thumbFile = File(vaultDir, "$id.thumb.enc")
         try {
             resolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(partialFile).use { output -> CryptoManager.encrypt(input, output) }
+                FileOutputStream(partialFile).use { output ->
+                    CryptoManager.encrypt(input, output) { copied ->
+                        onProgress?.invoke(copied, declaredSize)
+                    }
+                }
             } ?: throw IOException("파일을 읽을 수 없습니다")
             if (!partialFile.renameTo(dataFile)) throw IOException("파일을 저장할 수 없습니다")
-            val thumbnail = createThumbnail(uri, isVideo)
+            val thumbnail = createThumbnail(uri, isVideo, isImage)
             if (thumbnail != null) {
                 thumbFile.writeBytes(CryptoManager.encryptBytes(thumbnail))
             }
@@ -200,7 +210,7 @@ class VaultRepository private constructor(private val app: Application) {
                 addedAt = System.currentTimeMillis(),
                 isVideo = isVideo,
                 folderId = null,
-                category = MediaCategory.forImport(isVideo, safeName)
+                category = MediaCategory.forImport(isVideo, isImage, safeName)
             )
             indexMutex.withLock {
                 val index = readIndex()
@@ -255,9 +265,15 @@ class VaultRepository private constructor(private val app: Application) {
         }
     }
 
+    private fun exportDirectoryType(item: VaultItem): String = when {
+        item.isVideo -> Environment.DIRECTORY_MOVIES
+        item.mimeType.startsWith("image/") -> Environment.DIRECTORY_PICTURES
+        else -> Environment.DIRECTORY_DOWNLOADS
+    }
+
     @Suppress("DEPRECATION")
     private fun exportLegacy(item: VaultItem, temp: File) {
-        val type = if (item.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+        val type = exportDirectoryType(item)
         val dir = File(Environment.getExternalStoragePublicDirectory(type), "CalcHider")
         if (!dir.exists() && !dir.mkdirs()) throw IOException("저장 폴더를 만들 수 없습니다")
         var target = File(dir, item.name)
@@ -273,12 +289,12 @@ class VaultRepository private constructor(private val app: Application) {
 
     private fun exportToMediaStore(item: VaultItem, temp: File) {
         val resolver = app.contentResolver
-        val collection = if (item.isVideo) {
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        } else {
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val collection = when {
+            item.isVideo -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            item.mimeType.startsWith("image/") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
         }
-        val relative = if (item.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+        val relative = exportDirectoryType(item)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, item.name)
             put(MediaStore.MediaColumns.MIME_TYPE, item.mimeType)
@@ -301,6 +317,7 @@ class VaultRepository private constructor(private val app: Application) {
 
     fun cleanupTemps() {
         tmpDir.deleteRecursively()
+        vaultDir.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() }
     }
 
     private fun deleteTemps(id: String) {
@@ -421,7 +438,8 @@ class VaultRepository private constructor(private val app: Application) {
      * Builds a thumbnail straight from the original MediaStore entry while it still exists.
      * This avoids decrypting the whole file to a temporary copy during import.
      */
-    private fun createThumbnail(uri: Uri, isVideo: Boolean): ByteArray? {
+    private fun createThumbnail(uri: Uri, isVideo: Boolean, isImage: Boolean): ByteArray? {
+        if (!isVideo && !isImage) return null
         val fromStore = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
                 app.contentResolver.loadThumbnail(uri, Size(THUMBNAIL_MAX, THUMBNAIL_MAX), null)
@@ -435,7 +453,7 @@ class VaultRepository private constructor(private val app: Application) {
             else -> ImageUtils.decodeSampledFromUri(app.contentResolver, uri, THUMBNAIL_MAX)
         }
         if (bitmap == null) return null
-        val needsExifRotation = !isVideo && fromStore == null
+        val needsExifRotation = isImage && fromStore == null
         val upright = if (needsExifRotation) {
             ImageUtils.applyExifRotation(app.contentResolver, uri, bitmap)
         } else {
@@ -460,17 +478,26 @@ class VaultRepository private constructor(private val app: Application) {
         }
     }
 
-    private fun queryDisplayName(uri: Uri): String? {
+    private fun queryNameAndSize(uri: Uri): Pair<String?, Long> {
         return runCatching {
-            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            app.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (index >= 0) cursor.getString(index) else null
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                    val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else -1L
+                    Pair(name?.takeIf { it.isNotBlank() }, size)
                 } else {
-                    null
+                    Pair(null, -1L)
                 }
             }
-        }.getOrNull()?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: Pair(null, -1L)
     }
 
     private fun sanitizeName(name: String): String {
@@ -478,10 +505,20 @@ class VaultRepository private constructor(private val app: Application) {
         return cleaned.ifEmpty { "media" }.take(120)
     }
 
-    private fun defaultName(isVideo: Boolean, mimeType: String): String {
+    private fun defaultName(isVideo: Boolean, isImage: Boolean, mimeType: String): String {
         var ext = extensionFor(mimeType, "").removePrefix(".")
-        if (ext == "bin") ext = if (isVideo) "mp4" else "jpg"
-        val prefix = if (isVideo) "video" else "photo"
+        if (ext == "bin") {
+            ext = when {
+                isVideo -> "mp4"
+                isImage -> "jpg"
+                else -> "bin"
+            }
+        }
+        val prefix = when {
+            isVideo -> "video"
+            isImage -> "photo"
+            else -> "file"
+        }
         return "${prefix}_${System.currentTimeMillis()}.$ext"
     }
 
@@ -506,7 +543,9 @@ class VaultRepository private constructor(private val app: Application) {
 
     private fun extensionFor(mimeType: String, name: String): String {
         val fromName = name.substringAfterLast('.', "").lowercase()
-        if (fromName.length in 1..5 && fromName.all { it.isLetterOrDigit() }) return ".$fromName"
+        if (fromName.length in 1..8 && fromName.all { it.isLetterOrDigit() }) return ".$fromName"
+        val fromMime = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+        if (!fromMime.isNullOrEmpty()) return ".$fromMime"
         return when (mimeType) {
             "image/jpeg" -> ".jpg"
             "image/png" -> ".png"

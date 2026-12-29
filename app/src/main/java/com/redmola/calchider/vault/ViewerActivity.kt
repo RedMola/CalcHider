@@ -155,12 +155,19 @@ class ViewerActivity : AppCompatActivity() {
                 return@launch
             }
             tempFile = file
-            if (found.isVideo) {
-                showVideo(file)
-            } else {
-                showImage(file)
+            when {
+                found.isVideo -> showVideo(file)
+                found.mimeType.startsWith("image/") -> showImage(file)
+                else -> showUnsupported()
             }
         }
+    }
+
+    private fun showUnsupported() {
+        binding.imageView.isVisible = false
+        binding.videoView.isVisible = false
+        binding.unsupportedView.isVisible = true
+        binding.progressBar.isVisible = false
     }
 
     private fun clearMedia() {
@@ -173,6 +180,7 @@ class ViewerActivity : AppCompatActivity() {
         binding.videoView.isVisible = false
         binding.imageView.setImageDrawable(null)
         binding.imageView.isVisible = false
+        binding.unsupportedView.isVisible = false
         tempFile?.delete()
         tempFile = null
         item = null

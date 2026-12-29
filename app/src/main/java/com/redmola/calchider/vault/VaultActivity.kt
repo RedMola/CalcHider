@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.view.LayoutInflater
 import android.view.WindowManager
@@ -94,8 +95,8 @@ class VaultActivity : AppCompatActivity() {
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (deleteBatchMode) {
-            val deleted = if (result.resultCode == Activity.RESULT_OK) deleteTotal else 0
-            finishDeletion(deleted)
+            val approved = if (result.resultCode == Activity.RESULT_OK) deleteTotal else 0
+            finishDeletion(deleteSuccess + approved)
         } else {
             if (result.resultCode == Activity.RESULT_OK) deleteSuccess++
             continueDeletion()
@@ -708,7 +709,18 @@ class VaultActivity : AppCompatActivity() {
                     success + failure + 1,
                     uris.size
                 )
-                val result = repository.importUri(uri, targetFolder)
+                val position = success + failure + 1
+                val result = repository.importUri(uri, targetFolder) { copied, total ->
+                    val text = if (total > 0) {
+                        val percent = ((copied * 100) / total).toInt().coerceIn(0, 100)
+                        getString(R.string.vault_importing_progress, position, uris.size, percent)
+                    } else {
+                        getString(R.string.vault_importing_bytes, position, uris.size, copied / (1024 * 1024))
+                    }
+                    runOnUiThread {
+                        if (importing) binding.progressText.text = text
+                    }
+                }
                 if (result.isSuccess) {
                     success++
                     importedUris.add(uri)
@@ -754,20 +766,31 @@ class VaultActivity : AppCompatActivity() {
 
     private fun deleteOriginals(uris: List<Uri>, onFinished: (Int) -> Unit) {
         deleteFinishedCallback = onFinished
-        deleteTotal = uris.size
         deleteSuccess = 0
         deleteQueue.clear()
+        // SAF documents (file picker or folder picker): delete directly through DocumentsContract.
+        val safUris = uris.filter { runCatching { DocumentsContract.isDocumentUri(this, it) }.getOrDefault(false) }
+        val mediaUris = uris.filterNot { it in safUris }
+        for (uri in safUris) {
+            val deleted = runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }.getOrDefault(false)
+            if (deleted) deleteSuccess++
+        }
+        if (mediaUris.isEmpty()) {
+            finishDeletion(deleteSuccess)
+            return
+        }
+        deleteTotal = mediaUris.size
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             deleteBatchMode = true
             val sender = runCatching {
-                MediaStore.createDeleteRequest(contentResolver, uris).intentSender
+                MediaStore.createDeleteRequest(contentResolver, mediaUris).intentSender
             }.getOrNull()
             if (sender == null || !launchDeleteSender(sender)) {
-                finishDeletion(0)
+                finishDeletion(deleteSuccess)
             }
         } else {
             deleteBatchMode = false
-            deleteQueue.addAll(uris)
+            deleteQueue.addAll(mediaUris)
             continueDeletion()
         }
     }

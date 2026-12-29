@@ -20,6 +20,19 @@
         android:layout_gravity="center"
         android:visibility="gone" />
 
+    <TextView
+        android:id="@+id/unsupportedView"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center"
+        android:lineSpacingExtra="6dp"
+        android:padding="24dp"
+        android:text="@string/viewer_unsupported"
+        android:textColor="@color/calc_text_primary"
+        android:textSize="16sp"
+        android:visibility="gone" />
+
     <ProgressBar
         android:id="@+id/progressBar"
         android:layout_width="44dp"

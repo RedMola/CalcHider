@@ -69,7 +69,11 @@ class MediaAdapter(
             binding.thumbImage.tag = item.id
             binding.thumbImage.scaleType = ImageView.ScaleType.FIT_CENTER
             binding.thumbImage.setImageResource(
-                if (item.isVideo) R.drawable.ic_video_placeholder else R.drawable.ic_image_placeholder
+                when {
+                    item.isVideo -> R.drawable.ic_video_placeholder
+                    item.mimeType.startsWith("image/") -> R.drawable.ic_image_placeholder
+                    else -> R.drawable.ic_file_placeholder
+                }
             )
             binding.root.setOnClickListener { onClick(item) }
             binding.root.setOnLongClickListener {

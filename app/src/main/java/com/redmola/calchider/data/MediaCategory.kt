@@ -15,8 +15,9 @@ object MediaCategory {
 
     val ALL = listOf(PHOTO, VIDEO, SCREENSHOT, DOWNLOAD, OTHER)
 
-    fun forImport(isVideo: Boolean, name: String): String {
+    fun forImport(isVideo: Boolean, isImage: Boolean, name: String): String {
         if (isVideo) return VIDEO
+        if (!isImage) return OTHER
         val lower = name.lowercase()
         return when {
             lower.contains("screenshot") || lower.contains("스크린샷") || lower.contains("screen_shot") -> SCREENSHOT
