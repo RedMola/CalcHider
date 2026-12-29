@@ -22,8 +22,8 @@ import com.redmola.calchider.security.CryptoManager
 import com.redmola.calchider.security.VaultCodec
 import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.util.ImageUtils
+import com.redmola.calchider.util.DuplicatePhotoFinder
 import com.redmola.calchider.util.MediaSniffer
-import com.redmola.calchider.util.ScreenshotCleaner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -614,42 +614,44 @@ class VaultRepository private constructor(private val app: Application) {
 
     // endregion
 
-    // region Screenshots
+    // region Duplicate photos
 
-    /** Finds screenshot images still present in the device gallery (MediaStore). */
-    @Suppress("DEPRECATION")
-    suspend fun findScreenshotUris(): List<Uri> = withContext(Dispatchers.IO) {
-        val result = ArrayList<Uri>()
+    /**
+     * Finds gallery photos whose content is byte-for-byte identical to an earlier copy
+     * (same size and SHA-256). One photo per identical group is kept; the rest are returned.
+     */
+    suspend fun findDuplicatePhotoUris(): List<Uri> = withContext(Dispatchers.IO) {
+        val entries = ArrayList<DuplicatePhotoFinder.Photo>()
         runCatching {
             val idCol = MediaStore.Images.Media._ID
-            val nameCol = MediaStore.Images.Media.DISPLAY_NAME
-            val pathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                MediaStore.Images.Media.RELATIVE_PATH
-            } else {
-                MediaStore.Images.Media.DATA
-            }
+            val sizeCol = MediaStore.Images.Media.SIZE
+            val dateCol = MediaStore.Images.Media.DATE_ADDED
             app.contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                arrayOf(idCol, nameCol, pathCol),
+                arrayOf(idCol, sizeCol, dateCol),
                 null,
                 null,
-                "${MediaStore.Images.Media.DATE_ADDED} DESC"
+                "$dateCol ASC"
             )?.use { cursor ->
                 val idIndex = cursor.getColumnIndex(idCol)
-                val nameIndex = cursor.getColumnIndex(nameCol)
-                val pathIndex = cursor.getColumnIndex(pathCol)
-                if (idIndex < 0) return@use
+                val sizeIndex = cursor.getColumnIndex(sizeCol)
+                val dateIndex = cursor.getColumnIndex(dateCol)
+                if (idIndex < 0 || sizeIndex < 0) return@use
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idIndex)
-                    val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
-                    val path = if (pathIndex >= 0) cursor.getString(pathIndex) else null
-                    if (ScreenshotCleaner.isScreenshot(name, path)) {
-                        result.add(ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id))
-                    }
+                    val size = if (cursor.isNull(sizeIndex)) 0L else cursor.getLong(sizeIndex)
+                    val date = if (dateIndex >= 0 && !cursor.isNull(dateIndex)) cursor.getLong(dateIndex) else 0L
+                    entries.add(DuplicatePhotoFinder.Photo(id, size, date))
                 }
             }
         }
-        result
+        val duplicateIds = DuplicatePhotoFinder.findDuplicates(entries) { id ->
+            runCatching {
+                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                app.contentResolver.openInputStream(uri)?.use { input -> DuplicatePhotoFinder.sha256(input) }
+            }.getOrNull()
+        }
+        duplicateIds.map { id -> ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id) }
     }
 
     // endregion

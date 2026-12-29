@@ -154,27 +154,27 @@ class VaultActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { }
 
-    private var pendingScreenshotUris: List<Uri>? = null
+    private var pendingPhotoDeleteUris: List<Uri>? = null
 
-    private val screenshotPermissions = registerForActivityResult(
+    private val photoScanPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        if (hasScreenshotAccess()) {
-            scanScreenshots()
+        if (hasPhotoScanAccess()) {
+            scanDuplicatePhotos()
         } else {
-            Toast.makeText(this, R.string.permission_screenshot_required, Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.permission_photo_required, Toast.LENGTH_LONG).show()
         }
     }
 
     private val legacyWritePermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        val uris = pendingScreenshotUris
-        pendingScreenshotUris = null
+        val uris = pendingPhotoDeleteUris
+        pendingPhotoDeleteUris = null
         if (granted && uris != null) {
-            runScreenshotDeletion(uris)
+            runPhotoDeletion(uris)
         } else if (!granted) {
-            Toast.makeText(this, R.string.screenshots_delete_failed, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.duplicates_delete_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -332,8 +332,8 @@ class VaultActivity : AppCompatActivity() {
             runCatching { restoreOpen.launch(arrayOf("*/*")) }.onFailure { VaultSession.exitExternalFlow() }
             true
         }
-        R.id.action_clear_screenshots -> {
-            onClearScreenshots()
+        R.id.action_remove_duplicates -> {
+            onRemoveDuplicatePhotos()
             true
         }
         R.id.action_trash -> {
@@ -1231,20 +1231,20 @@ class VaultActivity : AppCompatActivity() {
 
     // endregion
 
-    // region Screenshot cleaner
+    // region Duplicate photos
 
-    private fun onClearScreenshots() {
+    private fun onRemoveDuplicatePhotos() {
         if (ImportCoordinator.isRunning || exporting) return
-        if (!hasScreenshotAccess()) {
+        if (!hasPhotoScanAccess()) {
             VaultSession.enterExternalFlow()
-            runCatching { screenshotPermissions.launch(requiredScreenshotPermissions()) }
+            runCatching { photoScanPermissions.launch(requiredPhotoScanPermissions()) }
                 .onFailure { VaultSession.exitExternalFlow() }
             return
         }
-        scanScreenshots()
+        scanDuplicatePhotos()
     }
 
-    private fun requiredScreenshotPermissions(): Array<String> = when {
+    private fun requiredPhotoScanPermissions(): Array<String> = when {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
             Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
@@ -1255,7 +1255,7 @@ class VaultActivity : AppCompatActivity() {
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
-    private fun hasScreenshotAccess(): Boolean = when {
+    private fun hasPhotoScanAccess(): Boolean = when {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
             isGranted(Manifest.permission.READ_MEDIA_IMAGES) ||
                 isGranted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
@@ -1264,44 +1264,50 @@ class VaultActivity : AppCompatActivity() {
         else -> isGranted(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
-    private fun scanScreenshots() {
+    private fun scanDuplicatePhotos() {
+        if (exporting) return
+        exporting = true
+        renderOverlay()
+        binding.progressText.setText(R.string.duplicates_scanning)
         lifecycleScope.launch {
-            val uris = repository.findScreenshotUris()
+            val uris = repository.findDuplicatePhotoUris()
+            exporting = false
+            renderOverlay()
             if (uris.isEmpty()) {
-                Toast.makeText(this@VaultActivity, R.string.screenshots_none, Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@VaultActivity, R.string.duplicates_none, Toast.LENGTH_SHORT).show()
                 return@launch
             }
             MaterialAlertDialogBuilder(this@VaultActivity)
-                .setTitle(R.string.screenshots_delete_title)
-                .setMessage(getString(R.string.screenshots_delete_message, uris.size))
+                .setTitle(R.string.duplicates_delete_title)
+                .setMessage(getString(R.string.duplicates_delete_message, uris.size))
                 .setNegativeButton(R.string.cancel, null)
-                .setPositiveButton(R.string.delete) { _, _ -> deleteScreenshots(uris) }
+                .setPositiveButton(R.string.delete) { _, _ -> deleteDuplicatePhotos(uris) }
                 .show()
         }
     }
 
-    private fun deleteScreenshots(uris: List<Uri>) {
+    private fun deleteDuplicatePhotos(uris: List<Uri>) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             !isGranted(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         ) {
-            pendingScreenshotUris = uris
+            pendingPhotoDeleteUris = uris
             VaultSession.enterExternalFlow()
             runCatching { legacyWritePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
                 .onFailure {
-                    pendingScreenshotUris = null
+                    pendingPhotoDeleteUris = null
                     VaultSession.exitExternalFlow()
                 }
             return
         }
-        runScreenshotDeletion(uris)
+        runPhotoDeletion(uris)
     }
 
-    private fun runScreenshotDeletion(uris: List<Uri>) {
+    private fun runPhotoDeletion(uris: List<Uri>) {
         deleteOriginals(uris) { deleted ->
             val message = if (deleted > 0) {
-                getString(R.string.screenshots_deleted, deleted)
+                getString(R.string.duplicates_deleted, deleted)
             } else {
-                getString(R.string.screenshots_delete_failed)
+                getString(R.string.duplicates_delete_failed)
             }
             Toast.makeText(this@VaultActivity, message, Toast.LENGTH_LONG).show()
         }
