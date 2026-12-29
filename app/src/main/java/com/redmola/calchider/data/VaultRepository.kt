@@ -190,9 +190,10 @@ class VaultRepository private constructor(private val app: Application) {
         val dataFile = File(vaultDir, "$id.enc")
         val thumbFile = File(vaultDir, "$id.thumb.enc")
         try {
+            var importedBytes = 0L
             resolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(partialFile).use { output ->
-                    CryptoManager.encrypt(input, output) { copied ->
+                    importedBytes = CryptoManager.encrypt(input, output) { copied ->
                         onProgress?.invoke(copied, declaredSize)
                     }
                 }
@@ -211,7 +212,7 @@ class VaultRepository private constructor(private val app: Application) {
                 id = id,
                 name = safeName,
                 mimeType = mimeType,
-                size = max(0L, dataFile.length() - FILE_OVERHEAD_BYTES),
+                size = if (importedBytes > 0) importedBytes else max(0L, dataFile.length() - FILE_OVERHEAD_BYTES),
                 addedAt = System.currentTimeMillis(),
                 isVideo = isVideo,
                 folderId = null,
