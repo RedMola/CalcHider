@@ -198,7 +198,7 @@ class VaultRepository private constructor(private val app: Application) {
                 }
             } ?: throw IOException("파일을 읽을 수 없습니다")
             if (!partialFile.renameTo(dataFile)) throw IOException("파일을 저장할 수 없습니다")
-            val thumbnail = createThumbnail(uri, isVideo, isImage)
+            val thumbnail = runCatching { createThumbnail(uri, isVideo, isImage) }.getOrNull()
             if (thumbnail != null) {
                 thumbFile.writeBytes(CryptoManager.encryptBytes(thumbnail))
             }

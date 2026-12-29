@@ -6,11 +6,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.WindowManager
-import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
-import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import com.redmola.calchider.R
@@ -25,9 +22,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * In-app gallery that lists photos and videos from MediaStore.
- * Also offers the system file picker and folder picker (SAF) for files that
- * are not in MediaStore or for adding every file in a directory.
- * Returns the selected URIs so the vault can import them and delete the originals.
+ * The overflow menu asks [VaultActivity] to open the system file picker or
+ * folder picker itself, so that URI access grants stay valid during import.
  */
 class PickerActivity : AppCompatActivity() {
 
@@ -35,18 +31,6 @@ class PickerActivity : AppCompatActivity() {
     private lateinit var adapter: PickerAdapter
     private val selected = LinkedHashSet<Uri>()
     private val items = ArrayList<PickerItem>()
-
-    private val documentPicker = registerForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isNotEmpty()) returnResult(uris)
-    }
-
-    private val folderPicker = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        if (treeUri != null) collectDirectory(treeUri)
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,13 +60,11 @@ class PickerActivity : AppCompatActivity() {
         binding.toolbar.setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
                 R.id.action_pick_files -> {
-                    VaultSession.enterExternalFlow()
-                    documentPicker.launch(arrayOf("*/*"))
+                    sendRequest(REQUEST_FILES)
                     true
                 }
                 R.id.action_pick_folder -> {
-                    VaultSession.enterExternalFlow()
-                    folderPicker.launch(null)
+                    sendRequest(REQUEST_FOLDER)
                     true
                 }
                 else -> false
@@ -96,11 +78,6 @@ class PickerActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         if (!VaultSession.isUnlocked) finish()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        VaultSession.exitExternalFlow()
     }
 
     private fun loadMedia() {
@@ -208,57 +185,23 @@ class PickerActivity : AppCompatActivity() {
 
     private fun confirmSelection() {
         if (selected.isEmpty()) return
-        returnResult(selected)
-    }
-
-    private fun returnResult(uris: Collection<Uri>) {
-        val unique = uris.distinct()
-        unique.forEach { uri ->
-            runCatching {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-        }
-        setResult(RESULT_OK, Intent().putParcelableArrayListExtra(EXTRA_URIS, ArrayList(unique)))
+        setResult(
+            RESULT_OK,
+            Intent().putParcelableArrayListExtra(EXTRA_URIS, ArrayList(selected.distinct()))
+        )
         finish()
     }
 
-    private fun collectDirectory(treeUri: Uri) {
-        binding.progressBar.isVisible = true
-        lifecycleScope.launch {
-            val uris = withContext(Dispatchers.IO) { collectTreeUris(treeUri) }
-            binding.progressBar.isVisible = false
-            if (uris.isEmpty()) {
-                Toast.makeText(this@PickerActivity, R.string.picker_folder_empty, Toast.LENGTH_SHORT).show()
-            } else {
-                returnResult(uris)
-            }
-        }
-    }
-
-    private fun collectTreeUris(treeUri: Uri): List<Uri> {
-        val result = ArrayList<Uri>()
-        val root = runCatching { DocumentFile.fromTreeUri(this, treeUri) }.getOrNull() ?: return result
-        collectFiles(root, result, 0)
-        return result
-    }
-
-    private fun collectFiles(directory: DocumentFile, out: MutableList<Uri>, depth: Int) {
-        if (depth > MAX_TREE_DEPTH) return
-        val children = runCatching { directory.listFiles() }.getOrDefault(emptyArray())
-        for (child in children) {
-            if (out.size >= MAX_TREE_FILES) return
-            if (child.isDirectory) {
-                collectFiles(child, out, depth + 1)
-            } else if (child.isFile) {
-                out.add(child.uri)
-            }
-        }
+    private fun sendRequest(request: String) {
+        setResult(RESULT_OK, Intent().putExtra(EXTRA_REQUEST, request))
+        finish()
     }
 
     companion object {
         const val EXTRA_URIS = "uris"
+        const val EXTRA_REQUEST = "request"
+        const val REQUEST_FILES = "files"
+        const val REQUEST_FOLDER = "folder"
         private const val GRID_COLUMNS = 3
-        private const val MAX_TREE_FILES = 1000
-        private const val MAX_TREE_DEPTH = 16
     }
 }

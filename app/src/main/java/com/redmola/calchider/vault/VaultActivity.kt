@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.view.LayoutInflater
 import android.view.WindowManager
 import android.widget.Toast
@@ -24,6 +25,7 @@ import androidx.appcompat.widget.SearchView
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.core.view.isVisible
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -43,7 +45,11 @@ import com.redmola.calchider.ui.FolderAdapter
 import com.redmola.calchider.ui.FolderRow
 import com.redmola.calchider.ui.GridSpacingDecoration
 import com.redmola.calchider.ui.MediaAdapter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
+import java.io.IOException
 
 class VaultActivity : AppCompatActivity() {
 
@@ -76,11 +82,45 @@ class VaultActivity : AppCompatActivity() {
     private val pickerResult = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val uris = result.data?.let {
-                IntentCompat.getParcelableArrayListExtra(it, PickerActivity.EXTRA_URIS, Uri::class.java)
-            }.orEmpty()
-            if (uris.isNotEmpty()) importMedia(uris)
+        val data = result.data
+        if (result.resultCode != Activity.RESULT_OK || data == null) return@registerForActivityResult
+        when (data.getStringExtra(PickerActivity.EXTRA_REQUEST)) {
+            PickerActivity.REQUEST_FILES -> {
+                VaultSession.enterExternalFlow()
+                documentPicker.launch(arrayOf("*/*"))
+            }
+            PickerActivity.REQUEST_FOLDER -> {
+                VaultSession.enterExternalFlow()
+                folderPicker.launch(null)
+            }
+            else -> {
+                val uris = IntentCompat.getParcelableArrayListExtra(data, PickerActivity.EXTRA_URIS, Uri::class.java).orEmpty()
+                if (uris.isNotEmpty()) importMedia(uris)
+            }
+        }
+    }
+
+    private val documentPicker = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                runCatching {
+                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            importMedia(uris)
+        }
+    }
+
+    private val folderPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            collectDirectory(treeUri)
         }
     }
 
@@ -702,14 +742,15 @@ class VaultActivity : AppCompatActivity() {
             var success = 0
             var failure = 0
             val importedUris = ArrayList<Uri>()
+            val failedDetails = ArrayList<String>()
             for (uri in uris) {
+                val position = success + failure + 1
                 binding.progressText.text = resources.getQuantityString(
                     R.plurals.vault_importing,
                     uris.size,
-                    success + failure + 1,
+                    position,
                     uris.size
                 )
-                val position = success + failure + 1
                 val result = repository.importUri(uri, targetFolder) { copied, total ->
                     val text = if (total > 0) {
                         val percent = ((copied * 100) / total).toInt().coerceIn(0, 100)
@@ -726,20 +767,43 @@ class VaultActivity : AppCompatActivity() {
                     importedUris.add(uri)
                 } else {
                     failure++
+                    failedDetails.add(describeFailure(uri, result.exceptionOrNull()))
                 }
             }
             if (importedUris.isEmpty()) {
-                finishImport(success, failure, 0)
+                finishImport(success, failure, 0, failedDetails)
             } else {
                 binding.progressText.text = getString(R.string.vault_deleting_originals)
                 deleteOriginals(importedUris) { deleted ->
-                    finishImport(success, failure, deleted)
+                    finishImport(success, failure, deleted, failedDetails)
                 }
             }
         }
     }
 
-    private fun finishImport(imported: Int, failedImports: Int, deleted: Int) {
+    private fun describeFailure(uri: Uri, error: Throwable?): String {
+        val name = runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: getString(R.string.vault_import_failed_unknown_file)
+        val reason = when (error) {
+            is SecurityException -> getString(R.string.import_error_permission)
+            is FileNotFoundException -> getString(R.string.import_error_not_found)
+            is IOException -> error.message?.takeIf { it.isNotBlank() } ?: getString(R.string.import_error_io)
+            else -> error?.message?.takeIf { it.isNotBlank() } ?: getString(R.string.import_error_unknown)
+        }
+        return getString(R.string.vault_import_failed_detail_item, name, reason)
+    }
+
+    private fun finishImport(
+        imported: Int,
+        failedImports: Int,
+        deleted: Int,
+        failedDetails: List<String>
+    ) {
         importing = false
         binding.addFab.isEnabled = true
         binding.progressOverlay.isVisible = false
@@ -753,10 +817,50 @@ class VaultActivity : AppCompatActivity() {
             }
         }
         if (failedImports > 0) {
-            parts.add(getString(R.string.vault_import_failed, failedImports))
+            val detail = failedDetails.firstOrNull()
+            parts.add(
+                if (detail != null) getString(R.string.vault_import_failed_detail, failedImports, detail)
+                else getString(R.string.vault_import_failed, failedImports)
+            )
         }
         if (parts.isNotEmpty()) {
-            Toast.makeText(this, parts.joinToString(" "), Toast.LENGTH_LONG).show()
+            Toast.makeText(this, parts.joinToString("\n"), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun collectDirectory(treeUri: Uri) {
+        binding.addFab.isEnabled = false
+        binding.progressOverlay.isVisible = true
+        binding.progressText.setText(R.string.picker_folder_loading)
+        lifecycleScope.launch {
+            val uris = withContext(Dispatchers.IO) { collectTreeUris(treeUri) }
+            binding.progressOverlay.isVisible = false
+            binding.addFab.isEnabled = true
+            if (uris.isEmpty()) {
+                Toast.makeText(this@VaultActivity, R.string.picker_folder_empty, Toast.LENGTH_SHORT).show()
+            } else {
+                importMedia(uris)
+            }
+        }
+    }
+
+    private fun collectTreeUris(treeUri: Uri): List<Uri> {
+        val result = ArrayList<Uri>()
+        val root = runCatching { DocumentFile.fromTreeUri(this, treeUri) }.getOrNull() ?: return result
+        collectFiles(root, result, 0)
+        return result
+    }
+
+    private fun collectFiles(directory: DocumentFile, out: MutableList<Uri>, depth: Int) {
+        if (depth > MAX_TREE_DEPTH) return
+        val children = runCatching { directory.listFiles() }.getOrDefault(emptyArray())
+        for (child in children) {
+            if (out.size >= MAX_TREE_FILES) return
+            if (child.isDirectory) {
+                collectFiles(child, out, depth + 1)
+            } else if (child.isFile) {
+                out.add(child.uri)
+            }
         }
     }
 
@@ -901,6 +1005,8 @@ class VaultActivity : AppCompatActivity() {
     companion object {
         private const val GRID_COLUMNS = 3
         private const val FILTER_FAVORITE = "favorite"
+        private const val MAX_TREE_FILES = 1000
+        private const val MAX_TREE_DEPTH = 16
         private const val PREFS_UI = "vault_ui"
         private const val KEY_SORT = "sort"
     }
