@@ -6,6 +6,10 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.graphics.drawable.Animatable
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +17,7 @@ import android.view.WindowManager
 import android.widget.MediaController
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
@@ -24,6 +29,7 @@ import com.redmola.calchider.data.VaultItem
 import com.redmola.calchider.data.VaultRepository
 import com.redmola.calchider.databinding.ActivityViewerBinding
 import com.redmola.calchider.security.VaultSession
+import com.redmola.calchider.ui.MovieDrawable
 import com.redmola.calchider.util.ImageUtils
 import com.redmola.calchider.util.ShareHelper
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +53,7 @@ class ViewerActivity : AppCompatActivity() {
     private var slideshowJob: Job? = null
     private var slideshow = false
     private var currentIsImage = false
+    private var animatedDrawable: Animatable? = null
     private var pendingExport: VaultItem? = null
 
     private val writePermission = registerForActivityResult(
@@ -140,6 +147,7 @@ class ViewerActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         VaultSession.exitExternalFlow()
+        if (currentIsImage) animatedDrawable?.start()
         if (slideshow && currentIsImage) scheduleSlideshow()
     }
 
@@ -149,6 +157,7 @@ class ViewerActivity : AppCompatActivity() {
             saveVideoPosition()
             slideshowJob?.cancel()
             slideshowJob = null
+            animatedDrawable?.stop()
             binding.videoView.pause()
         }
     }
@@ -224,6 +233,8 @@ class ViewerActivity : AppCompatActivity() {
         slideshowJob?.cancel()
         slideshowJob = null
         currentIsImage = false
+        animatedDrawable?.stop()
+        animatedDrawable = null
         binding.progressBar.isVisible = false
         binding.videoView.stopPlayback()
         binding.videoView.isVisible = false
@@ -236,20 +247,79 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun showImage(file: File) {
+        val animated = item?.let { isAnimatedCandidate(it) } == true
         imageJob = lifecycleScope.launch {
             binding.progressBar.isVisible = true
-            val bitmap = withContext(Dispatchers.IO) { loadViewerBitmap(file) }
-            binding.progressBar.isVisible = false
-            if (bitmap == null) {
-                Toast.makeText(this@ViewerActivity, R.string.vault_load_failed, Toast.LENGTH_SHORT).show()
-                finish()
-                return@launch
+            val loaded: Any? = withContext(Dispatchers.IO) {
+                if (animated) loadAnimatedImage(file) ?: loadViewerBitmap(file) else loadViewerBitmap(file)
             }
-            binding.imageView.setImageBitmap(bitmap)
-            binding.imageView.isVisible = true
+            binding.progressBar.isVisible = false
+            when (loaded) {
+                is Bitmap -> {
+                    binding.imageView.setImageBitmap(loaded)
+                    binding.imageView.isVisible = true
+                }
+                is Drawable -> {
+                    binding.imageView.setImageDrawable(loaded)
+                    binding.imageView.isVisible = true
+                    if (loaded is Animatable) {
+                        animatedDrawable = loaded
+                        loaded.start()
+                    }
+                }
+                else -> {
+                    Toast.makeText(this@ViewerActivity, R.string.vault_load_failed, Toast.LENGTH_SHORT).show()
+                    finish()
+                    return@launch
+                }
+            }
             currentIsImage = true
             scheduleSlideshow()
         }
+    }
+
+    private fun isAnimatedCandidate(vaultItem: VaultItem): Boolean {
+        val mime = vaultItem.mimeType.lowercase()
+        val name = vaultItem.name.lowercase()
+        return mime == "image/gif" || mime == "image/webp" || name.endsWith(".gif") || name.endsWith(".webp")
+    }
+
+    /**
+     * Decodes GIF and WebP images as animated drawables so they keep playing.
+     * Android 9+ uses ImageDecoder; Android 8-9 uses Movie for GIFs.
+     */
+    private fun loadAnimatedImage(file: File): Drawable? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            for (dimension in intArrayOf(ANIMATED_IMAGE_MAX, 640, 400)) {
+                val drawable = runCatching { decodeAnimated(file, dimension) }.getOrNull()
+                if (drawable != null) return drawable
+            }
+            return null
+        }
+        return runCatching { MovieDrawable.fromFile(file, ANIMATED_IMAGE_MAX) }.getOrNull()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeAnimated(file: File, maxDimension: Int): Drawable? {
+        val source = ImageDecoder.createSource(file)
+        val listener = ImageDecoder.OnHeaderDecodedListener { decoder, info, _ ->
+            val width = info.size.width
+            val height = info.size.height
+            val longest = maxOf(width, height)
+            if (longest > maxDimension && longest > 0) {
+                val ratio = maxDimension.toFloat() / longest
+                decoder.setTargetSize(
+                    (width * ratio).toInt().coerceAtLeast(1),
+                    (height * ratio).toInt().coerceAtLeast(1)
+                )
+            }
+            decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
+        }
+        val drawable = ImageDecoder.decodeDrawable(source, listener) ?: return null
+        if (drawable is AnimatedImageDrawable) {
+            drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+        }
+        return drawable
     }
 
     /**
@@ -474,5 +544,6 @@ class ViewerActivity : AppCompatActivity() {
         const val EXTRA_ITEM_IDS = "item_ids"
         private const val PREFS_PLAYBACK = "vault_playback"
         private const val SLIDESHOW_DELAY_MS = 3000L
+        private const val ANIMATED_IMAGE_MAX = 1024
     }
 }

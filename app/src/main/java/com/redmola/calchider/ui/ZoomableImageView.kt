@@ -86,9 +86,10 @@ class ZoomableImageView @JvmOverloads constructor(
         val current = drawable ?: return
         val viewWidth = width.toFloat()
         val viewHeight = height.toFloat()
-        val drawableWidth = current.intrinsicWidth.toFloat()
-        val drawableHeight = current.intrinsicHeight.toFloat()
-        if (viewWidth <= 0f || viewHeight <= 0f || drawableWidth <= 0f || drawableHeight <= 0f) return
+        // Some animated drawables report no intrinsic size; fall back to the view size.
+        val drawableWidth = current.intrinsicWidth.toFloat().takeIf { it > 0f } ?: viewWidth
+        val drawableHeight = current.intrinsicHeight.toFloat().takeIf { it > 0f } ?: viewHeight
+        if (viewWidth <= 0f || viewHeight <= 0f) return
         baseScale = min(viewWidth / drawableWidth, viewHeight / drawableHeight)
         zoom = 1f
         transform.reset()
