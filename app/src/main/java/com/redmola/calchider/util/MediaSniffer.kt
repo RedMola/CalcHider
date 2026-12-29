@@ -74,6 +74,29 @@ object MediaSniffer {
             val text = String(header, 0, header.size, Charsets.ISO_8859_1).lowercase(Locale.US)
             return if (text.contains("webm")) "video/webm" else "video/x-matroska"
         }
+        // MPEG transport stream: 0x47 sync bytes 188 bytes apart.
+        if (header.size >= 2 && u(header, 0) == 0x47 &&
+            ((header.size > 188 && u(header, 188) == 0x47) || u(header, 1) == 0x40 || u(header, 1) == 0x50)
+        ) {
+            return "video/mp2t"
+        }
+        // MPEG program stream: pack start code 00 00 01 BA.
+        if (header.size >= 4 &&
+            u(header, 0) == 0x00 && u(header, 1) == 0x00 && u(header, 2) == 0x01 && u(header, 3) == 0xBA
+        ) {
+            return "video/mpeg"
+        }
+        // FLV: "FLV" + version byte (1).
+        if (header.size >= 4 && ascii(header, 0, 3) == "FLV" && u(header, 3) == 0x01) {
+            return "video/x-flv"
+        }
+        // ASF / WMV GUID: 30 26 B2 75 8E 66 CF 11.
+        if (header.size >= 8 &&
+            u(header, 0) == 0x30 && u(header, 1) == 0x26 && u(header, 2) == 0xB2 && u(header, 3) == 0x75 &&
+            u(header, 4) == 0x8E && u(header, 5) == 0x66 && u(header, 6) == 0xCF && u(header, 7) == 0x11
+        ) {
+            return "video/x-ms-wmv"
+        }
         return null
     }
 
@@ -92,6 +115,10 @@ object MediaSniffer {
         "video/3gpp", "video/3gpp2" -> "3gp"
         "video/quicktime" -> "mov"
         "video/x-msvideo" -> "avi"
+        "video/mp2t" -> "ts"
+        "video/mpeg" -> "mpg"
+        "video/x-flv" -> "flv"
+        "video/x-ms-wmv", "video/x-ms-asf" -> "wmv"
         else -> null
     }
 

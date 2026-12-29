@@ -40,6 +40,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
@@ -365,7 +366,8 @@ class VaultRepository private constructor(private val app: Application) {
             // look at the first bytes to find out whether it is a photo or a video.
             mimeType = sniffMime(uri)
         }
-        val finalMime = mimeType ?: "application/octet-stream"
+        val finalMime = (mimeType ?: "application/octet-stream").trim().lowercase(Locale.US)
+            .ifEmpty { "application/octet-stream" }
         val isVideo = finalMime.startsWith("video/")
         val isImage = finalMime.startsWith("image/")
         var safeName = sanitizeName(displayName ?: defaultName(isVideo, isImage, finalMime))
@@ -1086,6 +1088,10 @@ class VaultRepository private constructor(private val app: Application) {
             "mov" -> "video/quicktime"
             "m4v" -> "video/mp4"
             "avi" -> "video/x-msvideo"
+            "ts" -> "video/mp2t"
+            "mpg", "mpeg" -> "video/mpeg"
+            "flv" -> "video/x-flv"
+            "wmv", "asf" -> "video/x-ms-wmv"
             else -> null
         }
     }
@@ -1110,6 +1116,10 @@ class VaultRepository private constructor(private val app: Application) {
             "video/3gpp" -> ".3gp"
             "video/quicktime" -> ".mov"
             "video/x-msvideo" -> ".avi"
+            "video/mp2t" -> ".ts"
+            "video/mpeg" -> ".mpg"
+            "video/x-flv" -> ".flv"
+            "video/x-ms-wmv", "video/x-ms-asf" -> ".wmv"
             else -> ".bin"
         }
     }

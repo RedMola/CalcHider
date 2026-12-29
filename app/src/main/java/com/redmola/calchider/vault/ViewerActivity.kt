@@ -31,6 +31,7 @@ import com.redmola.calchider.databinding.ActivityViewerBinding
 import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.ui.MovieDrawable
 import com.redmola.calchider.util.ImageUtils
+import com.redmola.calchider.util.MediaSniffer
 import com.redmola.calchider.util.ShareHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +39,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 class ViewerActivity : AppCompatActivity() {
 
@@ -197,29 +199,54 @@ class ViewerActivity : AppCompatActivity() {
             updateFavoriteMenu(found)
             val file = runCatching { repository.decryptToTemp(found) }.getOrNull()
             if (file == null) {
-                Toast.makeText(this@ViewerActivity, R.string.vault_load_failed, Toast.LENGTH_SHORT).show()
-                finish()
+                stopSlideshow()
+                showUnsupported(R.string.vault_load_failed)
                 return@launch
             }
             tempFile = file
+            // Trust the file contents over the stored type: files moved from other apps
+            // may carry a wrong or missing extension/mime. Older imports also may not
+            // have been sniffed, so this makes them open without re-importing.
+            val actualMime = withContext(Dispatchers.IO) { sniffFileMime(file) }
+            val storedMime = found.mimeType.lowercase(Locale.US)
             when {
+                actualMime != null && actualMime.startsWith("video/") -> {
+                    stopSlideshow()
+                    showVideo(file, found)
+                }
+                actualMime != null && actualMime.startsWith("image/") -> showImage(file, actualMime)
                 found.isVideo -> {
                     stopSlideshow()
                     showVideo(file, found)
                 }
-                found.mimeType.startsWith("image/") -> showImage(file)
+                storedMime.startsWith("image/") -> showImage(file, storedMime)
                 else -> {
                     stopSlideshow()
-                    showUnsupported()
+                    showUnsupported(R.string.viewer_unsupported)
                 }
             }
         }
     }
 
-    private fun showUnsupported() {
+    private fun sniffFileMime(file: File): String? = runCatching {
+        val header = ByteArray(512)
+        val total = file.inputStream().use { input ->
+            var read = 0
+            while (read < header.size) {
+                val count = input.read(header, read, header.size - read)
+                if (count < 0) break
+                read += count
+            }
+            read
+        }
+        if (total <= 0) null else MediaSniffer.sniffMime(header.copyOf(total))
+    }.getOrNull()
+
+    private fun showUnsupported(messageRes: Int) {
         currentIsImage = false
         binding.imageView.isVisible = false
         binding.videoView.isVisible = false
+        binding.unsupportedView.setText(messageRes)
         binding.unsupportedView.isVisible = true
         binding.progressBar.isVisible = false
     }
@@ -246,8 +273,8 @@ class ViewerActivity : AppCompatActivity() {
         item = null
     }
 
-    private fun showImage(file: File) {
-        val animated = item?.let { isAnimatedCandidate(it) } == true
+    private fun showImage(file: File, mime: String) {
+        val animated = isAnimatedType(mime, item?.name)
         imageJob = lifecycleScope.launch {
             binding.progressBar.isVisible = true
             val loaded: Any? = withContext(Dispatchers.IO) {
@@ -268,8 +295,8 @@ class ViewerActivity : AppCompatActivity() {
                     }
                 }
                 else -> {
-                    Toast.makeText(this@ViewerActivity, R.string.vault_load_failed, Toast.LENGTH_SHORT).show()
-                    finish()
+                    stopSlideshow()
+                    showUnsupported(R.string.vault_load_failed)
                     return@launch
                 }
             }
@@ -278,10 +305,11 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun isAnimatedCandidate(vaultItem: VaultItem): Boolean {
-        val mime = vaultItem.mimeType.lowercase()
-        val name = vaultItem.name.lowercase()
-        return mime == "image/gif" || mime == "image/webp" || name.endsWith(".gif") || name.endsWith(".webp")
+    private fun isAnimatedType(mime: String, name: String?): Boolean {
+        val lowerMime = mime.lowercase(Locale.US)
+        val lowerName = name?.lowercase(Locale.US).orEmpty()
+        return lowerMime == "image/gif" || lowerMime == "image/webp" ||
+            lowerName.endsWith(".gif") || lowerName.endsWith(".webp")
     }
 
     /**
@@ -330,15 +358,42 @@ class ViewerActivity : AppCompatActivity() {
         val attempts = intArrayOf(viewerMaxDimension(), 1024, 640)
         for (dimension in attempts) {
             try {
-                val decoded = ImageUtils.decodeSampled(file, dimension) ?: return null
-                val rotated = ImageUtils.applyExifRotation(file, decoded)
-                if (rotated !== decoded) decoded.recycle()
-                return rotated
+                val decoded = ImageUtils.decodeSampled(file, dimension)
+                if (decoded != null) {
+                    val rotated = ImageUtils.applyExifRotation(file, decoded)
+                    if (rotated !== decoded) decoded.recycle()
+                    return rotated
+                }
             } catch (t: Throwable) {
                 // Try again with a smaller bitmap.
             }
+            // BitmapFactory cannot read every format (for example HEIF/AVIF on newer
+            // Android). ImageDecoder handles those and rotates EXIF by itself.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val viaDecoder = runCatching { decodeWithImageDecoder(file, dimension) }.getOrNull()
+                if (viaDecoder != null) return viaDecoder
+            }
         }
         return null
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeWithImageDecoder(file: File, maxDimension: Int): Bitmap? {
+        val source = ImageDecoder.createSource(file)
+        val listener = ImageDecoder.OnHeaderDecodedListener { decoder, info, _ ->
+            val width = info.size.width
+            val height = info.size.height
+            val longest = maxOf(width, height)
+            if (longest > maxDimension && longest > 0) {
+                val ratio = maxDimension.toFloat() / longest
+                decoder.setTargetSize(
+                    (width * ratio).toInt().coerceAtLeast(1),
+                    (height * ratio).toInt().coerceAtLeast(1)
+                )
+            }
+            decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
+        }
+        return ImageDecoder.decodeBitmap(source, listener)
     }
 
     private fun viewerMaxDimension(): Int {
@@ -374,8 +429,10 @@ class ViewerActivity : AppCompatActivity() {
             playbackPrefs.edit().remove(vaultItem.id).apply()
         }
         binding.videoView.setOnErrorListener { _, _, _ ->
-            Toast.makeText(this, R.string.vault_load_failed, Toast.LENGTH_SHORT).show()
-            finish()
+            // Some codecs cannot be decoded on every device. Keep the viewer open so
+            // the user can swipe or tap to another file or export this one.
+            binding.videoView.isVisible = false
+            showUnsupported(R.string.video_play_failed)
             true
         }
     }

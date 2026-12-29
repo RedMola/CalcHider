@@ -71,6 +71,38 @@ class MediaSnifferTest {
     }
 
     @Test
+    fun sniffsOtherVideoFormats() {
+        // MPEG-TS: 0x47 sync byte at 0 and 188.
+        val ts = ByteArray(376)
+        ts[0] = 0x47
+        ts[188] = 0x47
+        ts[1] = 0x40
+        assertEquals("video/mp2t", MediaSniffer.sniffMime(ts))
+        val tsShort = bytes(0x47, 0x40, 0x11, 0x10)
+        assertEquals("video/mp2t", MediaSniffer.sniffMime(tsShort))
+
+        // MPEG program stream: 00 00 01 BA.
+        assertEquals("video/mpeg", MediaSniffer.sniffMime(bytes(0x00, 0x00, 0x01, 0xBA, 0x44)))
+        // FLV: "FLV" + version 1.
+        assertEquals("video/x-flv", MediaSniffer.sniffMime("FLV\u0001\u0005".toByteArray(Charsets.ISO_8859_1)))
+        // ASF / WMV GUID.
+        assertEquals(
+            "video/x-ms-wmv",
+            MediaSniffer.sniffMime(bytes(0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0x00))
+        )
+        // "FLV" with another version byte is not recognized.
+        assertNull(MediaSniffer.sniffMime("FLV\u0002\u0005".toByteArray(Charsets.ISO_8859_1)))
+    }
+
+    @Test
+    fun extensionsForOtherVideoFormats() {
+        assertEquals("clip.ts", MediaSniffer.ensureMediaExtension("clip.bin", "video/mp2t"))
+        assertEquals("clip.mpg", MediaSniffer.ensureMediaExtension("clip", "video/mpeg"))
+        assertEquals("clip.flv", MediaSniffer.ensureMediaExtension("clip.dat", "video/x-flv"))
+        assertEquals("clip.wmv", MediaSniffer.ensureMediaExtension("clip", "video/x-ms-wmv"))
+    }
+
+    @Test
     fun unknownOrShortHeadersReturnNull() {
         assertNull(MediaSniffer.sniffMime(ByteArray(0)))
         assertNull(MediaSniffer.sniffMime(bytes(0xFF, 0xD8)))
