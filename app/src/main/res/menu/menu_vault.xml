@@ -7,6 +7,10 @@
         app:actionViewClass="androidx.appcompat.widget.SearchView"
         app:showAsAction="collapseActionView|ifRoom" />
     <item
+        android:id="@+id/action_migrate"
+        android:title="@string/action_migrate"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_new_folder"
         android:title="@string/action_new_folder"
         app:showAsAction="never" />

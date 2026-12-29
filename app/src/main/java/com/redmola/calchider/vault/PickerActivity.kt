@@ -10,6 +10,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.redmola.calchider.R
 import com.redmola.calchider.databinding.ActivityPickerBinding
 import com.redmola.calchider.security.VaultSession
@@ -65,6 +66,10 @@ class PickerActivity : AppCompatActivity() {
                 }
                 R.id.action_pick_folder -> {
                     sendRequest(REQUEST_FOLDER)
+                    true
+                }
+                R.id.action_migrate -> {
+                    showMigrateDialog()
                     true
                 }
                 else -> false
@@ -190,6 +195,16 @@ class PickerActivity : AppCompatActivity() {
             Intent().putParcelableArrayListExtra(EXTRA_URIS, ArrayList(selected.distinct()))
         )
         finish()
+    }
+
+    private fun showMigrateDialog() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.migrate_title)
+            .setMessage(R.string.migrate_message)
+            .setPositiveButton(R.string.migrate_pick_files) { _, _ -> sendRequest(REQUEST_FILES) }
+            .setNeutralButton(R.string.migrate_pick_folder) { _, _ -> sendRequest(REQUEST_FOLDER) }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun sendRequest(request: String) {

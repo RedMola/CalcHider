@@ -21,6 +21,7 @@ import com.redmola.calchider.security.CryptoManager
 import com.redmola.calchider.security.VaultCodec
 import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.util.ImageUtils
+import com.redmola.calchider.util.MediaSniffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -353,11 +354,38 @@ class VaultRepository private constructor(private val app: Application) {
     private fun resolveMeta(uri: Uri): SourceMeta {
         val resolver = app.contentResolver
         val (displayName, declaredSize) = queryNameAndSize(uri)
-        val mimeType = resolver.getType(uri) ?: guessMimeType(displayName) ?: "application/octet-stream"
-        val isVideo = mimeType.startsWith("video/")
-        val isImage = mimeType.startsWith("image/")
-        val safeName = sanitizeName(displayName ?: defaultName(isVideo, isImage, mimeType))
-        return SourceMeta(safeName, declaredSize, mimeType, isVideo, isImage)
+        var mimeType = resolver.getType(uri)
+        if (MediaSniffer.isGenericMime(mimeType)) {
+            mimeType = guessMimeType(displayName)
+        }
+        if (mimeType == null) {
+            // Files moved from other hider apps often have no or a fake extension:
+            // look at the first bytes to find out whether it is a photo or a video.
+            mimeType = sniffMime(uri)
+        }
+        val finalMime = mimeType ?: "application/octet-stream"
+        val isVideo = finalMime.startsWith("video/")
+        val isImage = finalMime.startsWith("image/")
+        var safeName = sanitizeName(displayName ?: defaultName(isVideo, isImage, finalMime))
+        if (isImage || isVideo) {
+            safeName = MediaSniffer.ensureMediaExtension(safeName, finalMime)
+        }
+        return SourceMeta(safeName, declaredSize, finalMime, isVideo, isImage)
+    }
+
+    private fun sniffMime(uri: Uri): String? {
+        return runCatching {
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                val header = ByteArray(64)
+                var total = 0
+                while (total < header.size) {
+                    val read = input.read(header, total, header.size - total)
+                    if (read < 0) break
+                    total += read
+                }
+                MediaSniffer.sniffMime(header.copyOf(total))
+            }
+        }.getOrNull()
     }
 
     suspend fun importUri(
@@ -1005,12 +1033,15 @@ class VaultRepository private constructor(private val app: Application) {
             "webp" -> "image/webp"
             "bmp" -> "image/bmp"
             "heic", "heif" -> "image/heic"
+            "avif" -> "image/avif"
+            "tif", "tiff" -> "image/tiff"
             "mp4" -> "video/mp4"
             "mkv" -> "video/x-matroska"
             "webm" -> "video/webm"
             "3gp" -> "video/3gpp"
             "mov" -> "video/quicktime"
             "m4v" -> "video/mp4"
+            "avi" -> "video/x-msvideo"
             else -> null
         }
     }
@@ -1027,11 +1058,14 @@ class VaultRepository private constructor(private val app: Application) {
             "image/webp" -> ".webp"
             "image/bmp" -> ".bmp"
             "image/heic", "image/heif" -> ".heic"
+            "image/avif" -> ".avif"
+            "image/tiff" -> ".tif"
             "video/mp4" -> ".mp4"
             "video/x-matroska" -> ".mkv"
             "video/webm" -> ".webm"
             "video/3gpp" -> ".3gp"
             "video/quicktime" -> ".mov"
+            "video/x-msvideo" -> ".avi"
             else -> ".bin"
         }
     }

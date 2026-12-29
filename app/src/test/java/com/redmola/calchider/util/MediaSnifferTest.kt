@@ -1,0 +1,114 @@
+package com.redmola.calchider.util
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MediaSnifferTest {
+
+    private fun bytes(vararg values: Int): ByteArray = ByteArray(values.size) { values[it].toByte() }
+
+    private fun withAscii(prefix: ByteArray, offset: Int, text: String, totalSize: Int = 64): ByteArray {
+        val result = ByteArray(totalSize)
+        prefix.copyInto(result, 0, 0, minOf(prefix.size, totalSize))
+        text.toByteArray(Charsets.ISO_8859_1).copyInto(result, offset, 0, minOf(text.length, totalSize - offset))
+        return result
+    }
+
+    @Test
+    fun sniffsCommonImageFormats() {
+        assertEquals("image/jpeg", MediaSniffer.sniffMime(bytes(0xFF, 0xD8, 0xFF, 0xE0, 0x00)))
+        assertEquals(
+            "image/png",
+            MediaSniffer.sniffMime(bytes(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00))
+        )
+        assertEquals("image/gif", MediaSniffer.sniffMime("GIF89a\u0001\u0000".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("image/gif", MediaSniffer.sniffMime("GIF87a\u0001\u0000".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("image/webp", MediaSniffer.sniffMime(withAscii("RIFF".toByteArray(), 8, "WEBP")))
+        assertEquals("image/bmp", MediaSniffer.sniffMime(bytes(0x42, 0x4D, 0x36, 0x00)))
+        assertEquals("image/tiff", MediaSniffer.sniffMime(bytes(0x49, 0x49, 0x2A, 0x00, 0x08)))
+        assertEquals("image/tiff", MediaSniffer.sniffMime(bytes(0x4D, 0x4D, 0x00, 0x2A, 0x00)))
+    }
+
+    @Test
+    fun sniffsIsoBmffFamilyByBrand() {
+        fun ftyp(brand: String): ByteArray {
+            val header = ByteArray(40)
+            "ftyp".toByteArray().copyInto(header, 4)
+            brand.toByteArray(Charsets.ISO_8859_1).copyInto(header, 8)
+            return header
+        }
+        assertEquals("video/mp4", MediaSniffer.sniffMime(ftyp("isom")))
+        assertEquals("video/mp4", MediaSniffer.sniffMime(ftyp("mp42")))
+        assertEquals("video/mp4", MediaSniffer.sniffMime(ftyp("M4V ")))
+        assertEquals("video/quicktime", MediaSniffer.sniffMime(ftyp("qt  ")))
+        assertEquals("video/3gpp", MediaSniffer.sniffMime(ftyp("3gp4")))
+        assertEquals("video/3gpp", MediaSniffer.sniffMime(ftyp("3g2a")))
+        assertEquals("image/heic", MediaSniffer.sniffMime(ftyp("heic")))
+        assertEquals("image/heic", MediaSniffer.sniffMime(ftyp("mif1")))
+        assertEquals("image/avif", MediaSniffer.sniffMime(ftyp("avif")))
+        assertNull(MediaSniffer.sniffMime(ftyp("zzzz")))
+    }
+
+    @Test
+    fun sniffsMatroskaAndWebm() {
+        val mkv = ByteArray(64)
+        bytes(0x1A, 0x45, 0xDF, 0xA3).copyInto(mkv, 0)
+        "matroska".toByteArray().copyInto(mkv, 20)
+        assertEquals("video/x-matroska", MediaSniffer.sniffMime(mkv))
+
+        val webm = ByteArray(64)
+        bytes(0x1A, 0x45, 0xDF, 0xA3).copyInto(webm, 0)
+        "webm".toByteArray().copyInto(webm, 20)
+        assertEquals("video/webm", MediaSniffer.sniffMime(webm))
+    }
+
+    @Test
+    fun sniffsAvi() {
+        assertEquals("video/x-msvideo", MediaSniffer.sniffMime(withAscii("RIFF".toByteArray(), 8, "AVI ")))
+    }
+
+    @Test
+    fun unknownOrShortHeadersReturnNull() {
+        assertNull(MediaSniffer.sniffMime(ByteArray(0)))
+        assertNull(MediaSniffer.sniffMime(bytes(0xFF, 0xD8)))
+        assertNull(MediaSniffer.sniffMime("hello world, not a media file".toByteArray()))
+        assertNull(MediaSniffer.sniffMime(bytes(0x25, 0x50, 0x44, 0x46, 0x2D))) // %PDF-
+    }
+
+    @Test
+    fun genericMimeDetection() {
+        assertTrue(MediaSniffer.isGenericMime(null))
+        assertTrue(MediaSniffer.isGenericMime(""))
+        assertTrue(MediaSniffer.isGenericMime("application/octet-stream"))
+        assertTrue(MediaSniffer.isGenericMime("*/*"))
+        assertFalse(MediaSniffer.isGenericMime("image/jpeg"))
+        assertFalse(MediaSniffer.isGenericMime("video/mp4"))
+        assertFalse(MediaSniffer.isGenericMime("application/pdf"))
+    }
+
+    @Test
+    fun repairsMissingOrGenericExtensions() {
+        assertEquals("photo.jpg", MediaSniffer.ensureMediaExtension("photo.bin", "image/jpeg"))
+        assertEquals("photo.jpg", MediaSniffer.ensureMediaExtension("photo", "image/jpeg"))
+        assertEquals("photo.jpg", MediaSniffer.ensureMediaExtension("photo.dat", "image/jpeg"))
+        assertEquals("photo.png", MediaSniffer.ensureMediaExtension("photo.tmp", "image/png"))
+        assertEquals("clip.mp4", MediaSniffer.ensureMediaExtension("clip", "video/mp4"))
+        assertEquals("clip.mp4", MediaSniffer.ensureMediaExtension("clip.bin", "video/mp4"))
+        assertEquals("IMG.2024.jpg", MediaSniffer.ensureMediaExtension("IMG.2024", "image/jpeg"))
+        assertEquals(".hidden.jpg", MediaSniffer.ensureMediaExtension(".hidden", "image/jpeg"))
+    }
+
+    @Test
+    fun correctExtensionsAndNonMediaNamesAreKept() {
+        assertEquals("photo.jpg", MediaSniffer.ensureMediaExtension("photo.jpg", "image/jpeg"))
+        assertEquals("IMG_0001.PNG", MediaSniffer.ensureMediaExtension("IMG_0001.PNG", "image/png"))
+        assertEquals("video.mkv", MediaSniffer.ensureMediaExtension("video.mkv", "video/x-matroska"))
+        assertEquals("document.pdf", MediaSniffer.ensureMediaExtension("document.pdf", "application/pdf"))
+        assertEquals("archive.zip", MediaSniffer.ensureMediaExtension("archive.zip", "application/zip"))
+        assertEquals("file.bin", MediaSniffer.ensureMediaExtension("file.bin", "application/octet-stream"))
+        assertEquals("unknown.xyz", MediaSniffer.ensureMediaExtension("unknown.xyz", "application/x-weird"))
+    }
+}

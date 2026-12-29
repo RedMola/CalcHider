@@ -271,6 +271,10 @@ class VaultActivity : AppCompatActivity() {
             showNewFolderDialog()
             true
         }
+        R.id.action_migrate -> {
+            showMigrateDialog()
+            true
+        }
         R.id.action_sort -> {
             showSortDialog()
             true
@@ -784,6 +788,22 @@ class VaultActivity : AppCompatActivity() {
                         .apply()
                     (binding.recyclerView.layoutManager as? GridLayoutManager)?.spanCount = columns
                 }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showMigrateDialog() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.migrate_title)
+            .setMessage(R.string.migrate_message)
+            .setPositiveButton(R.string.migrate_pick_files) { _, _ ->
+                VaultSession.enterExternalFlow()
+                runCatching { documentPicker.launch(arrayOf("*/*")) }.onFailure { VaultSession.exitExternalFlow() }
+            }
+            .setNeutralButton(R.string.migrate_pick_folder) { _, _ ->
+                VaultSession.enterExternalFlow()
+                runCatching { folderPicker.launch(null) }.onFailure { VaultSession.exitExternalFlow() }
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -1479,6 +1499,8 @@ class VaultActivity : AppCompatActivity() {
             if (child.isDirectory) {
                 collectFiles(child, out, depth + 1)
             } else if (child.isFile) {
+                // Skip gallery marker files used by other hider apps to hide folders.
+                if (child.name == ".nomedia") continue
                 out.add(child.uri)
             }
         }

@@ -9,4 +9,8 @@
         android:id="@+id/action_pick_folder"
         android:title="@string/picker_pick_folder"
         app:showAsAction="never" />
+    <item
+        android:id="@+id/action_migrate"
+        android:title="@string/action_migrate"
+        app:showAsAction="never" />
 </menu>
