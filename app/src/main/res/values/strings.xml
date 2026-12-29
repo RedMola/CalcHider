@@ -162,7 +162,8 @@
     <string name="category_deleted">카테고리를 삭제했습니다</string>
 
     <string name="viewer_unsupported">이 파일은 화면에서 미리 볼 수 없습니다.\n메뉴의 갤러리로 내보내기로 저장할 수 있습니다.</string>
-    <string name="video_play_failed">이 기기에서 재생할 수 없는 동영상입니다.\n메뉴의 갤러리로 내보내기로 저장할 수 있습니다.</string>
+    <string name="playback_failed">이 기기에서 재생할 수 없는 파일입니다.\n메뉴의 갤러리로 내보내기로 저장할 수 있습니다.</string>
+    <string name="viewer_format_detail">형식: %1$s</string>
     <string name="viewer_prev">이전 항목</string>
     <string name="viewer_next">다음 항목</string>
     <string name="action_slideshow_start">슬라이드쇼 시작</string>

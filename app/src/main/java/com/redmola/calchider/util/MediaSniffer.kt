@@ -48,6 +48,19 @@ object MediaSniffer {
 
     /** Returns an image or video mime type when [header] (first bytes of a file) is recognized. */
     fun sniffMime(header: ByteArray): String? {
+        // Audio: MP3 (ID3 tag or frame sync), FLAC, AMR, Ogg (audio or Theora video).
+        if (header.size >= 3 && ascii(header, 0, 3) == "ID3") return "audio/mpeg"
+        if (header.size >= 2 && u(header, 0) == 0xFF &&
+            (u(header, 1) == 0xFB || u(header, 1) == 0xF3 || u(header, 1) == 0xF2 || u(header, 1) == 0xFA)
+        ) {
+            return "audio/mpeg"
+        }
+        if (header.size >= 4 && ascii(header, 0, 4) == "fLaC") return "audio/flac"
+        if (header.size >= 5 && ascii(header, 0, 5) == "#!AMR") return "audio/amr"
+        if (header.size >= 4 && ascii(header, 0, 4) == "OggS") {
+            val text = String(header, 0, header.size, Charsets.ISO_8859_1).lowercase(Locale.US)
+            return if (text.contains("theora")) "video/ogg" else "audio/ogg"
+        }
         if (header.size >= 3 && u(header, 0) == 0xFF && u(header, 1) == 0xD8 && u(header, 2) == 0xFF) {
             return "image/jpeg"
         }
@@ -65,6 +78,7 @@ object MediaSniffer {
             when (ascii(header, 8, 4)) {
                 "WEBP" -> return "image/webp"
                 "AVI " -> return "video/x-msvideo"
+                "WAVE" -> return "audio/wav"
             }
         }
         if (header.size >= 2 && ascii(header, 0, 2) == "BM") return "image/bmp"
@@ -75,6 +89,7 @@ object MediaSniffer {
         if (header.size >= 12 && ascii(header, 4, 4) == "ftyp") {
             val brand = ascii(header, 8, 4).trim()
             return when {
+                brand == "M4A" || brand == "M4B" -> "audio/mp4"
                 brand.startsWith("avif") || brand.startsWith("avis") -> "image/avif"
                 brand in HEIC_BRANDS -> "image/heic"
                 brand == "qt" -> "video/quicktime"
@@ -111,6 +126,11 @@ object MediaSniffer {
         ) {
             return "video/x-ms-wmv"
         }
+        // Older QuickTime files without an ftyp atom start with moov/mdat/wide at offset 4.
+        if (header.size >= 8) {
+            val atom = ascii(header, 4, 4)
+            if (atom == "moov" || atom == "mdat" || atom == "wide") return "video/quicktime"
+        }
         return null
     }
 
@@ -133,6 +153,13 @@ object MediaSniffer {
         "video/mpeg" -> "mpg"
         "video/x-flv" -> "flv"
         "video/x-ms-wmv", "video/x-ms-asf" -> "wmv"
+        "video/ogg" -> "ogg"
+        "audio/mpeg" -> "mp3"
+        "audio/mp4" -> "m4a"
+        "audio/ogg" -> "ogg"
+        "audio/flac" -> "flac"
+        "audio/wav" -> "wav"
+        "audio/amr" -> "amr"
         else -> null
     }
 
@@ -142,7 +169,7 @@ object MediaSniffer {
      */
     fun ensureMediaExtension(name: String, mimeType: String): String {
         val mime = mimeType.lowercase(Locale.US)
-        if (!mime.startsWith("image/") && !mime.startsWith("video/")) return name
+        if (!mime.startsWith("image/") && !mime.startsWith("video/") && !mime.startsWith("audio/")) return name
         val dot = name.lastIndexOf('.')
         // A leading dot (e.g. ".hidden") is part of the name, not an extension.
         val hasExtension = dot > 0 && dot < name.length - 1

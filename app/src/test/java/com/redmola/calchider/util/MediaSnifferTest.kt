@@ -110,11 +110,51 @@ class MediaSnifferTest {
     }
 
     @Test
+    fun sniffsAudioAndOggFormats() {
+        fun ftyp(brand: String): ByteArray {
+            val header = ByteArray(40)
+            "ftyp".toByteArray().copyInto(header, 4)
+            brand.toByteArray(Charsets.ISO_8859_1).copyInto(header, 8)
+            return header
+        }
+        assertEquals("audio/mp4", MediaSniffer.sniffMime(ftyp("M4A ")))
+        assertEquals("audio/mp4", MediaSniffer.sniffMime(ftyp("M4B ")))
+        assertEquals("audio/mpeg", MediaSniffer.sniffMime("ID3\u0004\u0000".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("audio/mpeg", MediaSniffer.sniffMime(bytes(0xFF, 0xFB, 0x90, 0x00)))
+        assertEquals("audio/flac", MediaSniffer.sniffMime("fLaC\u0000".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("audio/amr", MediaSniffer.sniffMime("#!AMR\n".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("audio/wav", MediaSniffer.sniffMime(withAscii("RIFF".toByteArray(), 8, "WAVE")))
+
+        val oggAudio = ByteArray(64)
+        "OggS".toByteArray().copyInto(oggAudio, 0)
+        "OpusHead".toByteArray().copyInto(oggAudio, 28)
+        assertEquals("audio/ogg", MediaSniffer.sniffMime(oggAudio))
+
+        val oggVideo = ByteArray(64)
+        "OggS".toByteArray().copyInto(oggVideo, 0)
+        "theora".toByteArray().copyInto(oggVideo, 28)
+        assertEquals("video/ogg", MediaSniffer.sniffMime(oggVideo))
+    }
+
+    @Test
+    fun sniffsQuickTimeWithoutFtypAtom() {
+        val moov = ByteArray(16)
+        "moov".toByteArray().copyInto(moov, 4)
+        assertEquals("video/quicktime", MediaSniffer.sniffMime(moov))
+        val mdat = ByteArray(16)
+        "mdat".toByteArray().copyInto(mdat, 4)
+        assertEquals("video/quicktime", MediaSniffer.sniffMime(mdat))
+    }
+
+    @Test
     fun extensionsForOtherVideoFormats() {
         assertEquals("clip.ts", MediaSniffer.ensureMediaExtension("clip.bin", "video/mp2t"))
         assertEquals("clip.mpg", MediaSniffer.ensureMediaExtension("clip", "video/mpeg"))
         assertEquals("clip.flv", MediaSniffer.ensureMediaExtension("clip.dat", "video/x-flv"))
         assertEquals("clip.wmv", MediaSniffer.ensureMediaExtension("clip", "video/x-ms-wmv"))
+        assertEquals("song.mp3", MediaSniffer.ensureMediaExtension("song.bin", "audio/mpeg"))
+        assertEquals("song.m4a", MediaSniffer.ensureMediaExtension("song", "audio/mp4"))
+        assertEquals("clip.ogg", MediaSniffer.ensureMediaExtension("clip", "video/ogg"))
     }
 
     @Test

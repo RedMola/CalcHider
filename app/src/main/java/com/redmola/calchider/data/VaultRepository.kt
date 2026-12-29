@@ -1083,6 +1083,13 @@ class VaultRepository private constructor(private val app: Application) {
             "mpg", "mpeg" -> "video/mpeg"
             "flv" -> "video/x-flv"
             "wmv", "asf" -> "video/x-ms-wmv"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "ogg", "oga" -> "audio/ogg"
+            "ogv" -> "video/ogg"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "amr" -> "audio/amr"
             else -> null
         }
     }
@@ -1111,6 +1118,13 @@ class VaultRepository private constructor(private val app: Application) {
             "video/mpeg" -> ".mpg"
             "video/x-flv" -> ".flv"
             "video/x-ms-wmv", "video/x-ms-asf" -> ".wmv"
+            "video/ogg" -> ".ogg"
+            "audio/mpeg" -> ".mp3"
+            "audio/mp4" -> ".m4a"
+            "audio/ogg" -> ".ogg"
+            "audio/flac" -> ".flac"
+            "audio/wav" -> ".wav"
+            "audio/amr" -> ".amr"
             else -> ".bin"
         }
     }

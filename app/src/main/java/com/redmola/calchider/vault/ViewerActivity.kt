@@ -56,6 +56,7 @@ class ViewerActivity : AppCompatActivity() {
     private var slideshow = false
     private var currentIsImage = false
     private var animatedDrawable: Animatable? = null
+    private var playbackWatchdog: Job? = null
     private var pendingExport: VaultItem? = null
 
     private val writePermission = registerForActivityResult(
@@ -202,7 +203,7 @@ class ViewerActivity : AppCompatActivity() {
             val file = runCatching { repository.decryptToTemp(found) }.getOrNull()
             if (file == null) {
                 stopSlideshow()
-                showUnsupported(R.string.vault_load_failed)
+                showUnsupported(R.string.vault_load_failed, found.mimeType)
                 return@launch
             }
             tempFile = file
@@ -211,20 +212,22 @@ class ViewerActivity : AppCompatActivity() {
             // have been sniffed, so this makes them open without re-importing.
             val actualMime = withContext(Dispatchers.IO) { sniffFileMime(file) }
             val storedMime = found.mimeType.lowercase(Locale.US)
+            val effectiveMime = actualMime ?: when {
+                found.isVideo -> "video/*"
+                storedMime.startsWith("image/") || storedMime.startsWith("video/") ||
+                    storedMime.startsWith("audio/") -> storedMime
+                else -> null
+            }
+            val playableFile = withContext(Dispatchers.IO) { renameTempForMime(file, actualMime) }
             when {
-                actualMime != null && actualMime.startsWith("video/") -> {
+                effectiveMime == null -> {
                     stopSlideshow()
-                    showVideo(file, found)
+                    showUnsupported(R.string.viewer_unsupported, actualMime ?: storedMime)
                 }
-                actualMime != null && actualMime.startsWith("image/") -> showImage(file, actualMime)
-                found.isVideo -> {
-                    stopSlideshow()
-                    showVideo(file, found)
-                }
-                storedMime.startsWith("image/") -> showImage(file, storedMime)
+                effectiveMime.startsWith("image/") -> showImage(playableFile, effectiveMime)
                 else -> {
                     stopSlideshow()
-                    showUnsupported(R.string.viewer_unsupported)
+                    showPlayback(playableFile, found, effectiveMime)
                 }
             }
         }
@@ -234,11 +237,42 @@ class ViewerActivity : AppCompatActivity() {
         file.inputStream().use { input -> MediaSniffer.sniffStream(input) }
     }.getOrNull()
 
-    private fun showUnsupported(messageRes: Int) {
+    /**
+     * Gives the temp file an extension that matches its real content. Some parsers pick a
+     * container by extension, and older imports from other apps may still end in ".bin".
+     */
+    private fun renameTempForMime(file: File, mime: String?): File {
+        val ext = mime?.let { MediaSniffer.extensionFor(it) } ?: return file
+        if (file.extension.equals(ext, ignoreCase = true)) return file
+        val target = File(file.parentFile, "${file.nameWithoutExtension}.$ext")
+        if (target.exists()) target.delete()
+        if (!runCatching { file.renameTo(target) }.getOrDefault(false)) return file
+        tempFile = target
+        return target
+    }
+
+    /** Short description of the detected format, shown on error screens to aid reporting. */
+    private fun formatLabel(mime: String?): String {
+        val base = mime?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
+        if (base.isNotEmpty() && base != "application/octet-stream" && base != "*/*") {
+            val kind = when {
+                base.startsWith("image/") -> "사진"
+                base.startsWith("video/") -> "동영상"
+                base.startsWith("audio/") -> "오디오"
+                else -> "파일"
+            }
+            return "$kind · $base"
+        }
+        val ext = item?.name?.substringAfterLast('.', "")?.lowercase(Locale.US).orEmpty()
+        return if (ext.isNotEmpty()) "알 수 없는 형식 (확장자 .$ext)" else "알 수 없는 형식"
+    }
+
+    private fun showUnsupported(messageRes: Int, mime: String?) {
         currentIsImage = false
         binding.imageView.isVisible = false
         binding.videoView.isVisible = false
-        binding.unsupportedView.setText(messageRes)
+        val detail = getString(R.string.viewer_format_detail, formatLabel(mime))
+        binding.unsupportedView.text = getString(messageRes) + "\n\n" + detail
         binding.unsupportedView.isVisible = true
         binding.progressBar.isVisible = false
     }
@@ -251,6 +285,8 @@ class ViewerActivity : AppCompatActivity() {
         imageJob = null
         slideshowJob?.cancel()
         slideshowJob = null
+        playbackWatchdog?.cancel()
+        playbackWatchdog = null
         currentIsImage = false
         animatedDrawable?.stop()
         animatedDrawable = null
@@ -288,7 +324,7 @@ class ViewerActivity : AppCompatActivity() {
                 }
                 else -> {
                     stopSlideshow()
-                    showUnsupported(R.string.vault_load_failed)
+                    showUnsupported(R.string.vault_load_failed, mime)
                     return@launch
                 }
             }
@@ -388,7 +424,8 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun showVideo(file: File, vaultItem: VaultItem) {
+    /** Plays videos and audio files through VideoView (audio plays with a black picture). */
+    private fun showPlayback(file: File, vaultItem: VaultItem, mime: String) {
         currentIsImage = false
         binding.imageView.isVisible = false
         binding.videoView.isVisible = true
@@ -397,8 +434,10 @@ class ViewerActivity : AppCompatActivity() {
         binding.videoView.setMediaController(controller)
         binding.videoView.setVideoPath(file.absolutePath)
         binding.videoView.setOnPreparedListener { player: MediaPlayer ->
+            playbackWatchdog?.cancel()
+            playbackWatchdog = null
             binding.progressBar.isVisible = false
-            player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            runCatching { player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT) }
             // Resume where the user stopped last time.
             val saved = playbackPrefs.getLong(vaultItem.id, 0L)
             val duration = runCatching { player.duration }.getOrDefault(0)
@@ -414,9 +453,20 @@ class ViewerActivity : AppCompatActivity() {
         binding.videoView.setOnErrorListener { _, _, _ ->
             // Some codecs cannot be decoded on every device. Keep the viewer open so
             // the user can swipe or tap to another file or export this one.
+            playbackWatchdog?.cancel()
+            playbackWatchdog = null
             binding.videoView.isVisible = false
-            showUnsupported(R.string.video_play_failed)
+            showUnsupported(R.string.playback_failed, mime)
             true
+        }
+        // Do not spin forever if the device neither prepares nor reports an error.
+        playbackWatchdog?.cancel()
+        playbackWatchdog = lifecycleScope.launch {
+            delay(PLAYBACK_TIMEOUT_MS)
+            playbackWatchdog = null
+            runCatching { binding.videoView.stopPlayback() }
+            binding.videoView.isVisible = false
+            showUnsupported(R.string.playback_failed, mime)
         }
     }
 
@@ -589,5 +639,6 @@ class ViewerActivity : AppCompatActivity() {
         private const val PREFS_PLAYBACK = "vault_playback"
         private const val SLIDESHOW_DELAY_MS = 3000L
         private const val ANIMATED_IMAGE_MAX = 1024
+        private const val PLAYBACK_TIMEOUT_MS = 15_000L
     }
 }
