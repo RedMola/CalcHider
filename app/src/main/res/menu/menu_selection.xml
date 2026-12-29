@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/action_sel_favorite"
+        android:title="@string/action_sel_favorite"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_sel_move"
+        android:title="@string/action_sel_move"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_sel_category"
+        android:title="@string/action_sel_category"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_sel_delete"
+        android:title="@string/action_sel_delete"
+        app:showAsAction="never" />
+</menu>

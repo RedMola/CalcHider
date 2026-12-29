@@ -23,10 +23,20 @@ class MediaAdapter(
 
     private val items = ArrayList<VaultItem>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var selectionMode = false
+    private var selectedIds: Set<String> = emptySet()
 
     fun submit(newItems: List<VaultItem>) {
         items.clear()
         items.addAll(newItems)
+        notifyDataSetChanged()
+    }
+
+    fun updateSelection(mode: Boolean, ids: Set<String>) {
+        val snapshot = ids.toSet()
+        if (selectionMode == mode && selectedIds == snapshot) return
+        selectionMode = mode
+        selectedIds = snapshot
         notifyDataSetChanged()
     }
 
@@ -48,6 +58,13 @@ class MediaAdapter(
 
     inner class MediaViewHolder(private val binding: ItemMediaBinding) : RecyclerView.ViewHolder(binding.root) {
         fun bind(item: VaultItem) {
+            val selecting = selectionMode
+            val selected = selecting && selectedIds.contains(item.id)
+            binding.selectIcon.isVisible = selecting
+            binding.selectIcon.setImageResource(
+                if (selected) R.drawable.ic_check_circle else R.drawable.ic_unselected_circle
+            )
+            binding.thumbImage.alpha = if (selected) 0.55f else 1f
             binding.videoBadge.isVisible = item.isVideo
             binding.thumbImage.tag = item.id
             binding.thumbImage.scaleType = ImageView.ScaleType.FIT_CENTER

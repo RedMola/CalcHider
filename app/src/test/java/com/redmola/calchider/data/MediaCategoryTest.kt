@@ -1,0 +1,21 @@
+package com.redmola.calchider.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class MediaCategoryTest {
+
+    @Test
+    fun videosAreAutoCategorizedAsVideo() {
+        assertEquals(MediaCategory.VIDEO, MediaCategory.forImport(true, "Screenshot_1.mp4"))
+        assertEquals(MediaCategory.VIDEO, MediaCategory.forImport(true, "movie.mp4"))
+    }
+
+    @Test
+    fun screenshotsAndDownloadsAreDetectedByName() {
+        assertEquals(MediaCategory.SCREENSHOT, MediaCategory.forImport(false, "Screenshot_20260101.png"))
+        assertEquals(MediaCategory.SCREENSHOT, MediaCategory.forImport(false, "스크린샷_2026-01-01.png"))
+        assertEquals(MediaCategory.DOWNLOAD, MediaCategory.forImport(false, "downloaded_photo.jpg"))
+        assertEquals(MediaCategory.PHOTO, MediaCategory.forImport(false, "IMG_0001.jpg"))
+    }
+}

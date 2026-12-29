@@ -3,6 +3,7 @@ package com.redmola.calchider.vault
 import android.Manifest
 import android.app.Activity
 import android.app.RecoverableSecurityException
+import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
 import android.content.pm.PackageManager
@@ -18,6 +19,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SearchView
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.core.view.isVisible
@@ -44,6 +46,8 @@ import kotlinx.coroutines.launch
 
 class VaultActivity : AppCompatActivity() {
 
+    private enum class SortMode { NEWEST, OLDEST, NAME, SIZE }
+
     private lateinit var binding: ActivityVaultBinding
     private lateinit var repository: VaultRepository
     private lateinit var pinManager: PinManager
@@ -54,7 +58,13 @@ class VaultActivity : AppCompatActivity() {
     private var allItems: List<VaultItem> = emptyList()
     private var folders: List<VaultFolder> = emptyList()
     private var currentFolderId: String? = null
-    private var selectedCategory: String? = null
+    private var selectedFilter: String? = null
+    private var searchQuery = ""
+    private var sortMode = SortMode.NEWEST
+    private var visibleIds: List<String> = emptyList()
+
+    private var selectionMode = false
+    private val selectedIds = LinkedHashSet<String>()
 
     private var deleteBatchMode = false
     private var deleteTotal = 0
@@ -106,11 +116,12 @@ class VaultActivity : AppCompatActivity() {
         setContentView(binding.root)
         repository = VaultRepository.get(this)
         pinManager = PinManager(this)
+        loadSortPreference()
 
         adapter = MediaAdapter(
             repository = repository,
-            onClick = { item -> openViewer(item) },
-            onLongClick = { item -> showItemOptions(item) }
+            onClick = { item -> onItemClick(item) },
+            onLongClick = { item -> onItemLongClick(item) }
         )
         binding.recyclerView.layoutManager = GridLayoutManager(this, GRID_COLUMNS)
         binding.recyclerView.adapter = adapter
@@ -127,37 +138,58 @@ class VaultActivity : AppCompatActivity() {
         binding.folderRecyclerView.adapter = folderAdapter
 
         binding.categoryGroup.setOnCheckedStateChangeListener { _, checkedIds ->
-            selectedCategory = categoryForChip(checkedIds.firstOrNull())
+            selectedFilter = filterForChip(checkedIds.firstOrNull())
             renderState()
         }
 
-        binding.toolbar.setNavigationOnClickListener {
-            if (currentFolderId != null) closeFolder() else finish()
-        }
-        binding.toolbar.inflateMenu(R.menu.menu_vault)
+        binding.toolbar.setNavigationOnClickListener { handleBack() }
         binding.toolbar.setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
                 R.id.action_new_folder -> {
                     showNewFolderDialog()
                     true
                 }
+                R.id.action_sort -> {
+                    showSortDialog()
+                    true
+                }
                 R.id.action_change_pin -> {
                     showChangePinDialog()
+                    true
+                }
+                R.id.action_sel_favorite -> {
+                    toggleSelectionFavorite()
+                    true
+                }
+                R.id.action_sel_move -> {
+                    showMoveDialogForSelection()
+                    true
+                }
+                R.id.action_sel_category -> {
+                    showCategoryDialogForSelection()
+                    true
+                }
+                R.id.action_sel_delete -> {
+                    confirmDeleteSelection()
                     true
                 }
                 else -> false
             }
         }
+        inflateVaultMenu()
+
         binding.addFolderButton.setOnClickListener { showNewFolderDialog() }
         binding.addFab.setOnClickListener { launchPicker() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (currentFolderId != null) {
-                    closeFolder()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                when {
+                    selectionMode -> exitSelection()
+                    currentFolderId != null -> closeFolder()
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
                 }
             }
         })
@@ -179,7 +211,47 @@ class VaultActivity : AppCompatActivity() {
         if (isFinishing) VaultSession.lock()
     }
 
-    // region State and filtering
+    // region Toolbar, navigation and state
+
+    private fun handleBack() {
+        when {
+            selectionMode -> exitSelection()
+            currentFolderId != null -> closeFolder()
+            else -> finish()
+        }
+    }
+
+    private fun loadSortPreference() {
+        val prefs = getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_SORT, null)
+        sortMode = runCatching { SortMode.valueOf(saved.orEmpty()) }.getOrDefault(SortMode.NEWEST)
+    }
+
+    private fun inflateVaultMenu() {
+        binding.toolbar.menu.clear()
+        binding.toolbar.inflateMenu(R.menu.menu_vault)
+        val searchItem = binding.toolbar.menu.findItem(R.id.action_search) ?: return
+        val searchView = searchItem.actionView as? SearchView ?: return
+        searchView.queryHint = getString(R.string.search_hint)
+        if (searchQuery.isNotEmpty()) {
+            searchView.setQuery(searchQuery, false)
+        }
+        searchView.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
+            override fun onQueryTextSubmit(query: String?): Boolean {
+                searchView.clearFocus()
+                return true
+            }
+
+            override fun onQueryTextChange(newText: String?): Boolean {
+                val query = newText?.trim().orEmpty()
+                if (query != searchQuery) {
+                    searchQuery = query
+                    renderState()
+                }
+                return true
+            }
+        })
+    }
 
     private fun refreshAll() {
         lifecycleScope.launch {
@@ -197,36 +269,67 @@ class VaultActivity : AppCompatActivity() {
         }
         val folder = folders.firstOrNull { it.id == currentFolderId }
         val atRoot = folder == null
-        binding.toolbar.title = if (atRoot) getString(R.string.vault_title) else folder?.name.orEmpty()
-        binding.foldersSection.isVisible = atRoot
+        if (!selectionMode) {
+            binding.toolbar.title = if (atRoot) getString(R.string.vault_title) else folder?.name.orEmpty()
+            binding.foldersSection.isVisible = atRoot
+            binding.addFab.isVisible = true
+        } else {
+            binding.foldersSection.isVisible = false
+            binding.addFab.isVisible = false
+        }
         if (atRoot) {
             folderAdapter.submit(
                 folders.map { f -> FolderRow(f, allItems.count { it.folderId == f.id }) }
             )
         }
         val visible = allItems
-            .filter { it.folderId == currentFolderId && (selectedCategory == null || it.category == selectedCategory) }
-            .sortedByDescending { it.addedAt }
+            .filter { item ->
+                item.folderId == currentFolderId &&
+                    matchesFilter(item) &&
+                    (searchQuery.isEmpty() || item.name.contains(searchQuery, ignoreCase = true))
+            }
+            .let { list ->
+                when (sortMode) {
+                    SortMode.NEWEST -> list.sortedByDescending { it.addedAt }
+                    SortMode.OLDEST -> list.sortedBy { it.addedAt }
+                    SortMode.NAME -> list.sortedBy { it.name.lowercase() }
+                    SortMode.SIZE -> list.sortedByDescending { it.size }
+                }
+            }
+        visibleIds = visible.map { it.id }
         adapter.submit(visible)
-        binding.toolbar.subtitle = if (visible.isEmpty()) {
-            null
-        } else {
-            resources.getQuantityString(R.plurals.vault_count, visible.size, visible.size)
+        adapter.updateSelection(selectionMode, selectedIds)
+        if (!selectionMode) {
+            binding.toolbar.subtitle = if (visible.isEmpty()) {
+                null
+            } else {
+                resources.getQuantityString(R.plurals.vault_count, visible.size, visible.size)
+            }
+            binding.emptyView.isVisible = visible.isEmpty()
+            binding.recyclerView.isVisible = visible.isNotEmpty()
+            updateEmptyText(atRoot)
         }
-        binding.emptyView.isVisible = visible.isEmpty()
-        binding.recyclerView.isVisible = visible.isNotEmpty()
-        updateEmptyText(atRoot)
+    }
+
+    private fun matchesFilter(item: VaultItem): Boolean = when (selectedFilter) {
+        null -> true
+        FILTER_FAVORITE -> item.favorite
+        else -> item.category == selectedFilter
     }
 
     private fun updateEmptyText(atRoot: Boolean) {
         val titleRes: Int
         val hintRes: Int
         when {
-            atRoot && selectedCategory == null -> {
+            selectedFilter == FILTER_FAVORITE -> {
+                titleRes = R.string.vault_empty_favorite
+                hintRes = R.string.vault_empty_favorite_hint
+            }
+            atRoot && selectedFilter == null -> {
                 titleRes = R.string.vault_empty_title
                 hintRes = R.string.vault_empty_hint
             }
-            atRoot || selectedCategory != null -> {
+            atRoot || selectedFilter != null -> {
                 titleRes = R.string.vault_empty_category
                 hintRes = R.string.vault_empty_category_hint
             }
@@ -239,7 +342,8 @@ class VaultActivity : AppCompatActivity() {
         binding.emptyHint.setText(hintRes)
     }
 
-    private fun categoryForChip(chipId: Int?): String? = when (chipId) {
+    private fun filterForChip(chipId: Int?): String? = when (chipId) {
+        R.id.chipFavorite -> FILTER_FAVORITE
         R.id.chipPhoto -> MediaCategory.PHOTO
         R.id.chipVideo -> MediaCategory.VIDEO
         R.id.chipScreenshot -> MediaCategory.SCREENSHOT
@@ -250,17 +354,138 @@ class VaultActivity : AppCompatActivity() {
 
     private fun openFolder(folder: VaultFolder) {
         currentFolderId = folder.id
+        searchQuery = ""
+        inflateVaultMenu()
         renderState()
     }
 
     private fun closeFolder() {
         currentFolderId = null
+        searchQuery = ""
+        inflateVaultMenu()
         renderState()
+    }
+
+    private fun onItemClick(item: VaultItem) {
+        if (selectionMode) toggleSelection(item) else openViewer(item)
+    }
+
+    private fun onItemLongClick(item: VaultItem) {
+        if (selectionMode) toggleSelection(item) else showItemOptions(item)
     }
 
     // endregion
 
-    // region Folders and categories UI
+    // region Selection mode
+
+    private fun enterSelection(item: VaultItem) {
+        selectionMode = true
+        selectedIds.clear()
+        selectedIds.add(item.id)
+        searchQuery = ""
+        binding.toolbar.navigationIcon = ContextCompat.getDrawable(this, R.drawable.ic_close)
+        binding.toolbar.menu.clear()
+        binding.toolbar.inflateMenu(R.menu.menu_selection)
+        binding.toolbar.title = getString(R.string.selection_count, selectedIds.size)
+        binding.toolbar.subtitle = null
+        binding.foldersSection.isVisible = false
+        binding.addFab.isVisible = false
+        binding.emptyView.isVisible = false
+        adapter.updateSelection(true, selectedIds)
+    }
+
+    private fun toggleSelection(item: VaultItem) {
+        if (!selectedIds.remove(item.id)) selectedIds.add(item.id)
+        if (selectedIds.isEmpty()) {
+            exitSelection()
+            return
+        }
+        binding.toolbar.title = getString(R.string.selection_count, selectedIds.size)
+        adapter.updateSelection(true, selectedIds)
+    }
+
+    private fun exitSelection() {
+        if (!selectionMode) return
+        selectionMode = false
+        selectedIds.clear()
+        adapter.updateSelection(false, emptySet())
+        binding.toolbar.navigationIcon = ContextCompat.getDrawable(this, R.drawable.ic_arrow_back)
+        inflateVaultMenu()
+        renderState()
+    }
+
+    private fun toggleSelectionFavorite() {
+        val ids = selectedIds.toList()
+        if (ids.isEmpty()) return
+        val makeFavorite = ids.any { id -> allItems.firstOrNull { it.id == id }?.favorite != true }
+        lifecycleScope.launch {
+            repository.updateFavorite(ids, makeFavorite)
+            exitSelection()
+            refreshAll()
+            val message = if (makeFavorite) R.string.item_favorite_added else R.string.item_favorite_removed
+            Toast.makeText(this@VaultActivity, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showMoveDialogForSelection() {
+        if (selectedIds.isEmpty()) return
+        showMoveDialog(selectedIds.toList(), null)
+    }
+
+    private fun showCategoryDialogForSelection() {
+        if (selectedIds.isEmpty()) return
+        showCategoryDialog(selectedIds.toList(), null)
+    }
+
+    private fun confirmDeleteSelection() {
+        val ids = selectedIds.toList()
+        if (ids.isEmpty()) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.selection_delete_title)
+            .setMessage(getString(R.string.selection_delete_message, ids.size))
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.delete) { _, _ ->
+                lifecycleScope.launch {
+                    repository.deleteItems(ids)
+                    exitSelection()
+                    refreshAll()
+                    Toast.makeText(this@VaultActivity, R.string.vault_deleted, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .show()
+    }
+
+    // endregion
+
+    // region Sort, folders and categories UI
+
+    private fun showSortDialog() {
+        val modes = SortMode.values()
+        val labels = modes.map { getString(sortLabelRes(it)) }.toTypedArray()
+        val checked = modes.indexOf(sortMode).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.action_sort)
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                if (modes[which] != sortMode) {
+                    sortMode = modes[which]
+                    getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_SORT, sortMode.name)
+                        .apply()
+                    renderState()
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun sortLabelRes(mode: SortMode): Int = when (mode) {
+        SortMode.NEWEST -> R.string.sort_newest
+        SortMode.OLDEST -> R.string.sort_oldest
+        SortMode.NAME -> R.string.sort_name
+        SortMode.SIZE -> R.string.sort_size
+    }
 
     private fun showNewFolderDialog() {
         showFolderNameDialog(getString(R.string.folder_new_title), "") { name ->
@@ -331,35 +556,51 @@ class VaultActivity : AppCompatActivity() {
     }
 
     private fun showItemOptions(item: VaultItem) {
+        val favoriteLabel = getString(if (item.favorite) R.string.action_unfavorite else R.string.action_favorite)
         val options = arrayOf(
+            favoriteLabel,
             getString(R.string.item_change_category),
             getString(R.string.item_move_folder),
+            getString(R.string.item_select_multiple),
             getString(R.string.delete)
         )
         MaterialAlertDialogBuilder(this)
             .setTitle(item.name)
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> showCategoryDialog(item)
-                    1 -> showMoveDialog(item)
-                    2 -> confirmDelete(item)
+                    0 -> toggleFavorite(item)
+                    1 -> showCategoryDialog(listOf(item.id), item.category)
+                    2 -> showMoveDialog(listOf(item.id), item.folderId)
+                    3 -> enterSelection(item)
+                    4 -> confirmDelete(item)
                 }
             }
             .show()
     }
 
-    private fun showCategoryDialog(item: VaultItem) {
+    private fun toggleFavorite(item: VaultItem) {
+        val next = !item.favorite
+        lifecycleScope.launch {
+            repository.updateFavorite(listOf(item.id), next)
+            refreshAll()
+            val message = if (next) R.string.item_favorite_added else R.string.item_favorite_removed
+            Toast.makeText(this@VaultActivity, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showCategoryDialog(ids: List<String>, currentCategory: String?) {
         val categories = MediaCategory.ALL
         val labels = categories.map { getString(MediaCategory.labelRes(it)) }.toTypedArray()
-        val checked = categories.indexOf(item.category).coerceAtLeast(0)
+        val checked = if (currentCategory != null) categories.indexOf(currentCategory).coerceAtLeast(0) else 0
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.item_change_category)
             .setSingleChoiceItems(labels, checked) { dialog, which ->
                 dialog.dismiss()
                 val category = categories[which]
-                if (category != item.category) {
+                if (ids.size > 1 || category != currentCategory) {
                     lifecycleScope.launch {
-                        repository.updateCategory(item.id, category)
+                        repository.updateCategoryFor(ids, category)
+                        exitSelection()
                         refreshAll()
                     }
                 }
@@ -368,24 +609,25 @@ class VaultActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showMoveDialog(item: VaultItem) {
+    private fun showMoveDialog(ids: List<String>, currentFolderIdOfItems: String?) {
         val names = ArrayList<String>()
-        val ids = ArrayList<String?>()
+        val folderIds = ArrayList<String?>()
         names.add(getString(R.string.folder_root))
-        ids.add(null)
+        folderIds.add(null)
         folders.forEach { folder ->
             names.add(folder.name)
-            ids.add(folder.id)
+            folderIds.add(folder.id)
         }
-        val checked = ids.indexOf(item.folderId).coerceAtLeast(0)
+        val checked = folderIds.indexOf(currentFolderIdOfItems).coerceAtLeast(0)
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.item_move_folder)
             .setSingleChoiceItems(names.toTypedArray(), checked) { dialog, which ->
                 dialog.dismiss()
-                val target = ids[which]
-                if (target != item.folderId) {
+                val target = folderIds[which]
+                if (ids.size > 1 || target != currentFolderIdOfItems) {
                     lifecycleScope.launch {
-                        repository.moveItem(item.id, target)
+                        repository.moveItems(ids, target)
+                        exitSelection()
                         refreshAll()
                         Toast.makeText(this@VaultActivity, R.string.item_moved, Toast.LENGTH_SHORT).show()
                     }
@@ -565,9 +807,12 @@ class VaultActivity : AppCompatActivity() {
     // endregion
 
     private fun openViewer(item: VaultItem) {
+        val ids = ArrayList(visibleIds)
+        if (item.id !in ids) ids.add(item.id)
         startActivity(
             Intent(this, ViewerActivity::class.java)
                 .putExtra(ViewerActivity.EXTRA_ITEM_ID, item.id)
+                .putStringArrayListExtra(ViewerActivity.EXTRA_ITEM_IDS, ids)
         )
     }
 
@@ -632,5 +877,8 @@ class VaultActivity : AppCompatActivity() {
 
     companion object {
         private const val GRID_COLUMNS = 3
+        private const val FILTER_FAVORITE = "favorite"
+        private const val PREFS_UI = "vault_ui"
+        private const val KEY_SORT = "sort"
     }
 }

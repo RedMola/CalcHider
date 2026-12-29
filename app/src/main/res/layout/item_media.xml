@@ -22,4 +22,14 @@
         android:importantForAccessibility="no"
         android:src="@drawable/ic_play_circle"
         android:visibility="gone" />
+
+    <ImageView
+        android:id="@+id/selectIcon"
+        android:layout_width="26dp"
+        android:layout_height="26dp"
+        android:layout_gravity="top|start"
+        android:layout_margin="6dp"
+        android:importantForAccessibility="no"
+        android:src="@drawable/ic_unselected_circle"
+        android:visibility="gone" />
 </com.redmola.calchider.ui.SquareFrameLayout>

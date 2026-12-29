@@ -8,7 +8,8 @@ data class VaultItem(
     val addedAt: Long,
     val isVideo: Boolean,
     val folderId: String? = null,
-    val category: String = MediaCategory.PHOTO
+    val category: String = MediaCategory.PHOTO,
+    val favorite: Boolean = false
 )
 
 data class VaultFolder(

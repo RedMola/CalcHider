@@ -103,29 +103,61 @@ class VaultRepository private constructor(private val app: Application) {
         }
     }
 
-    suspend fun moveItem(itemId: String, folderId: String?) {
+    suspend fun moveItems(ids: Collection<String>, folderId: String?) {
+        if (ids.isEmpty()) return
         withContext(Dispatchers.IO) {
             indexMutex.withLock {
                 val index = readIndex()
                 val target = folderId?.takeIf { id -> index.folders.any { it.id == id } }
                 writeIndex(
                     index.copy(
-                        items = index.items.map { if (it.id == itemId) it.copy(folderId = target) else it }
+                        items = index.items.map { if (it.id in ids) it.copy(folderId = target) else it }
                     )
                 )
             }
         }
     }
 
-    suspend fun updateCategory(itemId: String, category: String) {
+    suspend fun updateCategoryFor(ids: Collection<String>, category: String) {
+        if (ids.isEmpty()) return
         withContext(Dispatchers.IO) {
             indexMutex.withLock {
                 val index = readIndex()
                 writeIndex(
                     index.copy(
-                        items = index.items.map { if (it.id == itemId) it.copy(category = category) else it }
+                        items = index.items.map { if (it.id in ids) it.copy(category = category) else it }
                     )
                 )
+            }
+        }
+    }
+
+    suspend fun updateFavorite(ids: Collection<String>, favorite: Boolean) {
+        if (ids.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            indexMutex.withLock {
+                val index = readIndex()
+                writeIndex(
+                    index.copy(
+                        items = index.items.map { if (it.id in ids) it.copy(favorite = favorite) else it }
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun deleteItems(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            indexMutex.withLock {
+                val index = readIndex()
+                writeIndex(index.copy(items = index.items.filterNot { it.id in ids }))
+            }
+            ids.forEach { id ->
+                File(vaultDir, "$id.enc").delete()
+                File(vaultDir, "$id.thumb.enc").delete()
+                deleteTemps(id)
+                thumbnailCache.remove(id)
             }
         }
     }
@@ -205,16 +237,7 @@ class VaultRepository private constructor(private val app: Application) {
     }
 
     suspend fun delete(item: VaultItem) {
-        withContext(Dispatchers.IO) {
-            indexMutex.withLock {
-                val index = readIndex()
-                writeIndex(index.copy(items = index.items.filterNot { it.id == item.id }))
-            }
-            File(vaultDir, "${item.id}.enc").delete()
-            File(vaultDir, "${item.id}.thumb.enc").delete()
-            deleteTemps(item.id)
-            thumbnailCache.remove(item.id)
-        }
+        deleteItems(listOf(item.id))
     }
 
     suspend fun exportToGallery(item: VaultItem): Result<Unit> = withContext(Dispatchers.IO) {
@@ -330,7 +353,8 @@ class VaultRepository private constructor(private val app: Application) {
                     addedAt = obj.optLong("addedAt"),
                     isVideo = isVideo,
                     folderId = folderId,
-                    category = category
+                    category = category,
+                    favorite = obj.optBoolean("favorite")
                 )
             )
         }
@@ -350,6 +374,7 @@ class VaultRepository private constructor(private val app: Application) {
                     put("video", item.isVideo)
                     put("folder", item.folderId ?: JSONObject.NULL)
                     put("category", item.category)
+                    put("favorite", item.favorite)
                 }
             )
         }

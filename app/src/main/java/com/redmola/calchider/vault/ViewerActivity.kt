@@ -34,7 +34,10 @@ class ViewerActivity : AppCompatActivity() {
     private lateinit var repository: VaultRepository
     private var item: VaultItem? = null
     private var tempFile: File? = null
+    private var itemIds = ArrayList<String>()
+    private var currentIndex = -1
     private var loadJob: Job? = null
+    private var imageJob: Job? = null
     private var pendingExport: VaultItem? = null
 
     private val writePermission = registerForActivityResult(
@@ -68,6 +71,10 @@ class ViewerActivity : AppCompatActivity() {
         binding.viewerToolbar.setOnMenuItemClickListener { menuItem ->
             val current = item
             when (menuItem.itemId) {
+                R.id.action_favorite -> {
+                    toggleFavorite()
+                    true
+                }
                 R.id.action_export -> {
                     if (current != null) requestExport(current)
                     true
@@ -79,13 +86,19 @@ class ViewerActivity : AppCompatActivity() {
                 else -> false
             }
         }
+        binding.prevButton.setOnClickListener { navigate(-1) }
+        binding.nextButton.setOnClickListener { navigate(1) }
 
-        val itemId = intent.getStringExtra(EXTRA_ITEM_ID)
-        if (itemId == null) {
+        val startId = intent.getStringExtra(EXTRA_ITEM_ID)
+        val passedIds = intent.getStringArrayListExtra(EXTRA_ITEM_IDS).orEmpty()
+        itemIds = ArrayList(passedIds.distinct())
+        if (startId != null && startId !in itemIds) itemIds.add(startId)
+        val startIndex = if (startId != null) itemIds.indexOf(startId) else -1
+        if (startIndex < 0) {
             finish()
             return
         }
-        loadItem(itemId)
+        showAt(startIndex)
     }
 
     override fun onStart() {
@@ -106,22 +119,35 @@ class ViewerActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         loadJob?.cancel()
+        imageJob?.cancel()
         if (::binding.isInitialized) binding.videoView.stopPlayback()
         tempFile?.delete()
         tempFile = null
     }
 
-    private fun loadItem(itemId: String) {
+    private fun showAt(index: Int) {
+        if (index !in itemIds.indices) return
+        clearMedia()
+        currentIndex = index
+        val itemId = itemIds[index]
         binding.progressBar.isVisible = true
+        updateNavButtons()
         loadJob = lifecycleScope.launch {
             val found = repository.getItem(itemId)
             if (found == null) {
                 Toast.makeText(this@ViewerActivity, R.string.vault_file_missing, Toast.LENGTH_SHORT).show()
-                finish()
+                val removed = itemIds.indexOf(itemId)
+                if (removed >= 0) itemIds.removeAt(removed)
+                if (itemIds.isEmpty()) {
+                    finish()
+                } else {
+                    showAt(removed.coerceIn(0, itemIds.size - 1))
+                }
                 return@launch
             }
             item = found
             binding.viewerToolbar.title = found.name
+            updateFavoriteMenu(found)
             val file = runCatching { repository.decryptToTemp(found) }.getOrNull()
             if (file == null) {
                 Toast.makeText(this@ViewerActivity, R.string.vault_load_failed, Toast.LENGTH_SHORT).show()
@@ -134,12 +160,26 @@ class ViewerActivity : AppCompatActivity() {
             } else {
                 showImage(file)
             }
-            binding.progressBar.isVisible = false
         }
     }
 
+    private fun clearMedia() {
+        loadJob?.cancel()
+        loadJob = null
+        imageJob?.cancel()
+        imageJob = null
+        binding.progressBar.isVisible = false
+        binding.videoView.stopPlayback()
+        binding.videoView.isVisible = false
+        binding.imageView.setImageDrawable(null)
+        binding.imageView.isVisible = false
+        tempFile?.delete()
+        tempFile = null
+        item = null
+    }
+
     private fun showImage(file: File) {
-        showImageJob = lifecycleScope.launch {
+        imageJob = lifecycleScope.launch {
             binding.progressBar.isVisible = true
             val bitmap = withContext(Dispatchers.IO) {
                 ImageUtils.decodeSampled(file, MAX_IMAGE_DIMENSION)?.let {
@@ -156,8 +196,6 @@ class ViewerActivity : AppCompatActivity() {
             binding.imageView.isVisible = true
         }
     }
-
-    private var showImageJob: Job? = null
 
     private fun showVideo(file: File) {
         binding.imageView.isVisible = false
@@ -177,6 +215,40 @@ class ViewerActivity : AppCompatActivity() {
             finish()
             true
         }
+    }
+
+    private fun updateNavButtons() {
+        val multiple = itemIds.size > 1
+        binding.prevButton.isVisible = multiple
+        binding.nextButton.isVisible = multiple
+        binding.prevButton.isEnabled = currentIndex > 0
+        binding.nextButton.isEnabled = currentIndex < itemIds.size - 1
+        binding.prevButton.alpha = if (binding.prevButton.isEnabled) 1f else 0.35f
+        binding.nextButton.alpha = if (binding.nextButton.isEnabled) 1f else 0.35f
+    }
+
+    private fun navigate(delta: Int) {
+        val target = currentIndex + delta
+        if (target in itemIds.indices) showAt(target)
+    }
+
+    private fun toggleFavorite() {
+        val current = item ?: return
+        val next = !current.favorite
+        lifecycleScope.launch {
+            repository.updateFavorite(listOf(current.id), next)
+            val updated = current.copy(favorite = next)
+            item = updated
+            updateFavoriteMenu(updated)
+            val message = if (next) R.string.item_favorite_added else R.string.item_favorite_removed
+            Toast.makeText(this@ViewerActivity, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun updateFavoriteMenu(vaultItem: VaultItem) {
+        binding.viewerToolbar.menu.findItem(R.id.action_favorite)?.setTitle(
+            if (vaultItem.favorite) R.string.action_unfavorite else R.string.action_favorite
+        )
     }
 
     private fun requestExport(vaultItem: VaultItem) {
@@ -207,9 +279,15 @@ class ViewerActivity : AppCompatActivity() {
             .setNegativeButton(R.string.cancel, null)
             .setPositiveButton(R.string.delete) { _, _ ->
                 lifecycleScope.launch {
-                    repository.delete(vaultItem)
+                    repository.deleteItems(listOf(vaultItem.id))
                     Toast.makeText(this@ViewerActivity, R.string.vault_deleted, Toast.LENGTH_SHORT).show()
-                    finish()
+                    val removedIndex = itemIds.indexOf(vaultItem.id)
+                    if (removedIndex >= 0) itemIds.removeAt(removedIndex)
+                    if (itemIds.isEmpty()) {
+                        finish()
+                    } else {
+                        showAt(removedIndex.coerceIn(0, itemIds.size - 1))
+                    }
                 }
             }
             .show()
@@ -225,6 +303,7 @@ class ViewerActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_ITEM_ID = "item_id"
+        const val EXTRA_ITEM_IDS = "item_ids"
         private const val MAX_IMAGE_DIMENSION = 2048
     }
 }
