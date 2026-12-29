@@ -25,8 +25,10 @@
     <string name="vault_empty_favorite">즐겨찾기한 미디어가 없습니다</string>
     <string name="vault_empty_favorite_hint">미디어를 길게 눌러\n즐겨찾기에 추가해 보세요</string>
     <string name="vault_delete_title">삭제할까요?</string>
-    <string name="vault_delete_message">%1$s을(를) 보관함에서 완전히 삭제합니다.</string>
+    <string name="vault_trash_message">%1$s을(를) 휴지통으로 옮깁니다. 30일 동안 복원할 수 있습니다.</string>
     <string name="vault_deleted">삭제했습니다</string>
+    <string name="trash_move">휴지통으로 이동</string>
+    <string name="trashed">휴지통으로 옮겼습니다</string>
     <string name="vault_import_failed">%d개를 가져오지 못했습니다</string>
     <string name="vault_import_failed_detail">%1$d개를 가져오지 못했습니다 (%2$s)</string>
     <string name="vault_import_failed_detail_item">%1$s: %2$s</string>
@@ -53,6 +55,23 @@
         <item quantity="other">%d개를 숨기고 갤러리에서 삭제했습니다</item>
     </plurals>
 
+    <string name="import_duplicate_title">같은 파일이 이미 있습니다</string>
+    <string name="import_duplicate_message">%d개가 보관함에 이미 있습니다. 덮어쓸까요?</string>
+    <string name="import_overwrite">덮어쓰기</string>
+    <string name="import_skip">건너뛰기</string>
+    <string name="import_skipped">%d개는 이미 있어서 건너뛰었습니다</string>
+
+    <string name="import_notification_channel">가져오기</string>
+    <string name="import_notification_title">가져오는 중</string>
+    <string name="import_notification_progress">%1$d / %2$d · %3$s</string>
+    <string name="import_notification_done_failed">%1$d개를 숨겼고 %2$d개는 실패했습니다</string>
+    <string name="import_notification_failed_title">가져오기 실패</string>
+    <string name="import_notification_delete_title">원본 삭제 확인 필요</string>
+    <string name="import_notification_delete_text">숨긴 항목의 원본을 갤러리에서 삭제하려면 눌러서 확인하세요</string>
+    <plurals name="import_notification_done">
+        <item quantity="other">%d개를 숨겼습니다</item>
+    </plurals>
+
     <string name="cat_all">전체</string>
     <string name="cat_favorite">즐겨찾기</string>
     <string name="cat_photo">사진</string>
@@ -67,6 +86,8 @@
     <string name="folder_name_hint">폴더 이름</string>
     <string name="folder_name_error">이름을 입력하세요</string>
     <string name="folder_rename">이름 변경</string>
+    <string name="folder_export">폴더 내보내기</string>
+    <string name="folder_export_empty">내보낼 항목이 없습니다</string>
     <string name="folder_root">보관함 루트</string>
     <string name="folder_delete_title">폴더를 삭제할까요?</string>
     <string name="folder_delete_message">%1$s 폴더를 삭제합니다. 폴더 안의 미디어는 보관함 루트로 이동합니다.</string>
@@ -76,18 +97,47 @@
     <string name="item_move_folder">폴더로 이동</string>
     <string name="item_moved">이동했습니다</string>
     <string name="item_select_multiple">여러 항목 선택</string>
+    <string name="item_rename">이름 바꾸기</string>
+    <string name="item_info">정보</string>
+    <string name="item_delete_permanent_message">%1$s을(를) 보관함에서 완전히 삭제합니다. 되돌릴 수 없습니다.</string>
     <string name="action_favorite">즐겨찾기 추가</string>
     <string name="action_unfavorite">즐겨찾기 해제</string>
     <string name="item_favorite_added">즐겨찾기에 추가했습니다</string>
     <string name="item_favorite_removed">즐겨찾기에서 뺐습니다</string>
 
+    <string name="rename_title">이름 바꾸기</string>
+    <string name="rename_hint">새 이름</string>
+    <string name="rename_error">이름을 입력하세요</string>
+    <string name="renamed">이름을 바꿨습니다</string>
+    <string name="info_title">항목 정보</string>
+    <string name="info_message">이름: %1$s\n크기: %2$s\n종류: %3$s\n추가한 날짜: %4$s\n폴더: %5$s\n카테고리: %6$s\n즐겨찾기: %7$s</string>
+    <string name="info_folder_root">보관함 루트</string>
+    <string name="info_yes">예</string>
+    <string name="info_no">아니요</string>
+    <string name="info_trashed">휴지통: %1$s (30일 뒤 자동 삭제)</string>
+
     <string name="selection_count">%d개 선택됨</string>
     <string name="action_sel_favorite">즐겨찾기</string>
     <string name="action_sel_move">폴더로 이동</string>
     <string name="action_sel_category">카테고리 변경</string>
+    <string name="action_sel_export">내보내기</string>
+    <string name="action_sel_share">공유</string>
     <string name="action_sel_delete">삭제</string>
+    <string name="action_sel_restore">복원</string>
     <string name="selection_delete_title">선택한 항목을 삭제할까요?</string>
-    <string name="selection_delete_message">%d개를 보관함에서 완전히 삭제합니다.</string>
+    <string name="selection_trash_message">%d개를 휴지통으로 옮깁니다. 30일 동안 복원할 수 있습니다.</string>
+    <string name="selection_delete_permanent_message">%d개를 보관함에서 완전히 삭제합니다. 되돌릴 수 없습니다.</string>
+
+    <string name="trash_title">휴지통</string>
+    <string name="trash_empty_title">휴지통이 비어 있습니다</string>
+    <string name="trash_empty_hint">삭제한 항목은 30일 동안 여기에 보관됩니다</string>
+    <string name="trash_empty_menu">휴지통 비우기</string>
+    <string name="trash_empty_menu_confirm_title">휴지통을 비울까요?</string>
+    <string name="trash_empty_menu_confirm_message">휴지통의 %d개 항목을 완전히 삭제합니다. 되돌릴 수 없습니다.</string>
+    <string name="trash_emptied">휴지통을 비웠습니다</string>
+    <string name="action_item_restore">복원</string>
+    <string name="restored">복원했습니다</string>
+    <string name="action_delete_permanent">완전 삭제</string>
 
     <string name="action_search">검색</string>
     <string name="search_hint">이름 검색</string>
@@ -96,10 +146,26 @@
     <string name="sort_oldest">오래된순</string>
     <string name="sort_name">이름순</string>
     <string name="sort_size">용량순</string>
+    <string name="sort_favorite">즐겨찾기 우선</string>
+    <string name="action_grid_size">그리드 크기</string>
+    <string name="grid_columns">%d열</string>
+
+    <string name="action_manage_categories">카테고리 관리</string>
+    <string name="category_manage_title">사용자 카테고리</string>
+    <string name="category_add">＋ 새 카테고리</string>
+    <string name="category_new_title">새 카테고리</string>
+    <string name="category_rename">이름 변경</string>
+    <string name="category_name_hint">카테고리 이름</string>
+    <string name="category_name_error">이름을 입력하세요</string>
+    <string name="category_delete_title">카테고리를 삭제할까요?</string>
+    <string name="category_delete_message">%1$s 카테고리를 삭제합니다. 이 카테고리의 항목은 기타로 이동합니다.</string>
+    <string name="category_deleted">카테고리를 삭제했습니다</string>
 
     <string name="viewer_unsupported">이 파일은 화면에서 미리 볼 수 없습니다.\n메뉴의 갤러리로 내보내기로 저장할 수 있습니다.</string>
     <string name="viewer_prev">이전 항목</string>
     <string name="viewer_next">다음 항목</string>
+    <string name="action_slideshow_start">슬라이드쇼 시작</string>
+    <string name="action_slideshow_stop">슬라이드쇼 중지</string>
 
     <string name="picker_title">사진 선택</string>
     <string name="picker_pick_files">다른 파일에서 추가</string>
@@ -117,18 +183,61 @@
 
     <string name="action_new_folder">새 폴더</string>
     <string name="action_change_pin">PIN 변경</string>
+    <string name="action_trash">휴지통</string>
     <string name="action_export">갤러리로 내보내기</string>
     <string name="action_delete">삭제</string>
+    <string name="action_share">공유</string>
+    <string name="action_slideshow">슬라이드쇼</string>
+    <string name="share_title">공유</string>
+    <string name="share_failed">공유할 파일을 만들지 못했습니다</string>
+
+    <string name="export_ok">갤러리로 내보냈습니다</string>
+    <string name="export_failed">내보내지 못했습니다</string>
+    <string name="export_many_ok">%d개를 내보냈습니다</string>
+    <string name="export_many_partial">%1$d개를 내보냈고 %2$d개는 실패했습니다</string>
+    <string name="export_many_failed">내보내지 못했습니다</string>
+    <string name="export_progress">%1$d / %2$d 내보내는 중…</string>
+    <string name="export_permission_denied">저장 권한이 필요합니다</string>
+
     <string name="pin_change_title">PIN 변경</string>
+    <string name="pin_current">현재 PIN</string>
     <string name="pin_new">새 PIN (4~10자리)</string>
     <string name="pin_confirm">새 PIN 확인</string>
     <string name="pin_error_length">4~10자리 숫자를 입력하세요</string>
     <string name="pin_error_mismatch">PIN이 일치하지 않습니다</string>
+    <string name="pin_error_current">현재 PIN이 틀립니다</string>
     <string name="pin_changed">PIN을 변경했습니다</string>
 
-    <string name="export_ok">갤러리로 내보냈습니다</string>
-    <string name="export_failed">내보내지 못했습니다</string>
-    <string name="export_permission_denied">저장 권한이 필요합니다</string>
+    <string name="action_decoy_pin">위장 보관함 PIN</string>
+    <string name="decoy_pin_title">위장 보관함 PIN</string>
+    <string name="decoy_pin_hint">위장 PIN (4~10자리)</string>
+    <string name="decoy_pin_same_error">실제 PIN과 다른 숫자를 입력하세요</string>
+    <string name="decoy_pin_set">위장 보관함 PIN을 설정했습니다. 이 PIN으로 열면 빈 보관함이 보입니다.</string>
+    <string name="decoy_pin_removed">위장 보관함 PIN을 해제했습니다</string>
+    <string name="decoy_pin_remove">해제</string>
+
+    <string name="biometric_title">보관함 잠금 해제</string>
+    <string name="action_biometric_enable">생체인증 사용</string>
+    <string name="action_biometric_disable">생체인증 사용 안 함</string>
+    <string name="biometric_enabled">생체인증을 사용합니다. 계산기에서 빈 화면일 때 = 를 길게 누르면 열립니다.</string>
+    <string name="biometric_disabled">생체인증을 사용하지 않습니다</string>
+    <string name="biometric_unavailable">이 기기에서는 생체인증을 사용할 수 없습니다</string>
+    <string name="biometric_failed">인증하지 못했습니다</string>
+
+    <string name="action_backup">보관함 백업</string>
+    <string name="action_restore">백업 복구</string>
+    <string name="backup_password_set_title">백업 암호 설정</string>
+    <string name="backup_password_input_title">백업 암호 입력</string>
+    <string name="backup_password_hint">암호 (4자리 이상)</string>
+    <string name="backup_password_error">4자리 이상 입력하세요</string>
+    <string name="backup_running">백업하는 중…</string>
+    <string name="backup_ok">백업 파일을 저장했습니다</string>
+    <string name="backup_failed">백업하지 못했습니다</string>
+    <string name="restore_running">복구하는 중…</string>
+    <string name="restore_confirm_title">보관함을 복구할까요?</string>
+    <string name="restore_confirm_message">지금 보관함의 모든 항목이 백업 파일의 내용으로 바뀝니다. 되돌릴 수 없습니다.</string>
+    <string name="restore_ok">%d개를 복구했습니다</string>
+    <string name="restore_failed">복구하지 못했습니다. 암호가 틀리거나 백업 파일이 손상되었습니다.</string>
 
     <string name="cd_back">뒤로</string>
 </resources>

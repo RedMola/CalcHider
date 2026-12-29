@@ -1,7 +1,9 @@
 package com.redmola.calchider.vault
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaPlayer
@@ -23,8 +25,10 @@ import com.redmola.calchider.data.VaultRepository
 import com.redmola.calchider.databinding.ActivityViewerBinding
 import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.util.ImageUtils
+import com.redmola.calchider.util.ShareHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -33,12 +37,16 @@ class ViewerActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityViewerBinding
     private lateinit var repository: VaultRepository
+    private lateinit var playbackPrefs: SharedPreferences
     private var item: VaultItem? = null
     private var tempFile: File? = null
     private var itemIds = ArrayList<String>()
     private var currentIndex = -1
     private var loadJob: Job? = null
     private var imageJob: Job? = null
+    private var slideshowJob: Job? = null
+    private var slideshow = false
+    private var currentIsImage = false
     private var pendingExport: VaultItem? = null
 
     private val writePermission = registerForActivityResult(
@@ -66,6 +74,7 @@ class ViewerActivity : AppCompatActivity() {
         binding = ActivityViewerBinding.inflate(layoutInflater)
         setContentView(binding.root)
         repository = VaultRepository.get(this)
+        playbackPrefs = getSharedPreferences(PREFS_PLAYBACK, Context.MODE_PRIVATE)
 
         binding.viewerToolbar.setNavigationOnClickListener { finish() }
         binding.viewerToolbar.inflateMenu(R.menu.menu_viewer)
@@ -74,6 +83,14 @@ class ViewerActivity : AppCompatActivity() {
             when (menuItem.itemId) {
                 R.id.action_favorite -> {
                     toggleFavorite()
+                    true
+                }
+                R.id.action_share -> {
+                    if (current != null) shareItem(current)
+                    true
+                }
+                R.id.action_slideshow -> {
+                    toggleSlideshow()
                     true
                 }
                 R.id.action_export -> {
@@ -87,8 +104,20 @@ class ViewerActivity : AppCompatActivity() {
                 else -> false
             }
         }
-        binding.prevButton.setOnClickListener { navigate(-1) }
-        binding.nextButton.setOnClickListener { navigate(1) }
+        binding.prevButton.setOnClickListener {
+            stopSlideshow()
+            navigate(-1)
+        }
+        binding.nextButton.setOnClickListener {
+            stopSlideshow()
+            navigate(1)
+        }
+        binding.imageView.onHorizontalFling = { direction ->
+            if (itemIds.size > 1) {
+                stopSlideshow()
+                navigate(direction)
+            }
+        }
 
         val startId = intent.getStringExtra(EXTRA_ITEM_ID)
         val passedIds = intent.getStringArrayListExtra(EXTRA_ITEM_IDS).orEmpty()
@@ -99,6 +128,7 @@ class ViewerActivity : AppCompatActivity() {
             finish()
             return
         }
+        updateSlideshowMenu()
         showAt(startIndex)
     }
 
@@ -110,17 +140,24 @@ class ViewerActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         VaultSession.exitExternalFlow()
+        if (slideshow && currentIsImage) scheduleSlideshow()
     }
 
     override fun onStop() {
         super.onStop()
-        if (::binding.isInitialized) binding.videoView.pause()
+        if (::binding.isInitialized) {
+            saveVideoPosition()
+            slideshowJob?.cancel()
+            slideshowJob = null
+            binding.videoView.pause()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         loadJob?.cancel()
         imageJob?.cancel()
+        slideshowJob?.cancel()
         if (::binding.isInitialized) binding.videoView.stopPlayback()
         tempFile?.delete()
         tempFile = null
@@ -157,14 +194,21 @@ class ViewerActivity : AppCompatActivity() {
             }
             tempFile = file
             when {
-                found.isVideo -> showVideo(file)
+                found.isVideo -> {
+                    stopSlideshow()
+                    showVideo(file, found)
+                }
                 found.mimeType.startsWith("image/") -> showImage(file)
-                else -> showUnsupported()
+                else -> {
+                    stopSlideshow()
+                    showUnsupported()
+                }
             }
         }
     }
 
     private fun showUnsupported() {
+        currentIsImage = false
         binding.imageView.isVisible = false
         binding.videoView.isVisible = false
         binding.unsupportedView.isVisible = true
@@ -172,10 +216,14 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun clearMedia() {
+        saveVideoPosition()
         loadJob?.cancel()
         loadJob = null
         imageJob?.cancel()
         imageJob = null
+        slideshowJob?.cancel()
+        slideshowJob = null
+        currentIsImage = false
         binding.progressBar.isVisible = false
         binding.videoView.stopPlayback()
         binding.videoView.isVisible = false
@@ -199,6 +247,8 @@ class ViewerActivity : AppCompatActivity() {
             }
             binding.imageView.setImageBitmap(bitmap)
             binding.imageView.isVisible = true
+            currentIsImage = true
+            scheduleSlideshow()
         }
     }
 
@@ -230,7 +280,8 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun showVideo(file: File) {
+    private fun showVideo(file: File, vaultItem: VaultItem) {
+        currentIsImage = false
         binding.imageView.isVisible = false
         binding.videoView.isVisible = true
         val controller = MediaController(this)
@@ -240,14 +291,79 @@ class ViewerActivity : AppCompatActivity() {
         binding.videoView.setOnPreparedListener { player: MediaPlayer ->
             binding.progressBar.isVisible = false
             player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            // Resume where the user stopped last time.
+            val saved = playbackPrefs.getLong(vaultItem.id, 0L)
+            val duration = runCatching { player.duration }.getOrDefault(0)
+            if (saved > 1000L && (duration <= 0 || saved < duration - 1500L)) {
+                runCatching { binding.videoView.seekTo(saved.toInt()) }
+            }
             binding.videoView.start()
             controller.show(0)
+        }
+        binding.videoView.setOnCompletionListener {
+            playbackPrefs.edit().remove(vaultItem.id).apply()
         }
         binding.videoView.setOnErrorListener { _, _, _ ->
             Toast.makeText(this, R.string.vault_load_failed, Toast.LENGTH_SHORT).show()
             finish()
             true
         }
+    }
+
+    private fun saveVideoPosition() {
+        val current = item ?: return
+        if (!current.isVideo) return
+        runCatching {
+            val position = binding.videoView.currentPosition
+            val duration = binding.videoView.duration
+            if (position > 0) {
+                if (duration > 0 && position >= duration - 2000) {
+                    playbackPrefs.edit().remove(current.id).apply()
+                } else {
+                    playbackPrefs.edit().putLong(current.id, position.toLong()).apply()
+                }
+            }
+        }
+    }
+
+    private fun scheduleSlideshow() {
+        slideshowJob?.cancel()
+        slideshowJob = null
+        if (!slideshow || !currentIsImage) return
+        slideshowJob = lifecycleScope.launch {
+            delay(SLIDESHOW_DELAY_MS)
+            if (!slideshow) return@launch
+            if (currentIsImage && currentIndex < itemIds.size - 1) {
+                showAt(currentIndex + 1)
+            } else {
+                stopSlideshow()
+            }
+        }
+    }
+
+    private fun toggleSlideshow() {
+        if (slideshow) {
+            stopSlideshow()
+            return
+        }
+        slideshow = true
+        updateSlideshowMenu()
+        if (currentIsImage) scheduleSlideshow()
+    }
+
+    private fun stopSlideshow() {
+        if (!slideshow) return
+        slideshow = false
+        slideshowJob?.cancel()
+        slideshowJob = null
+        updateSlideshowMenu()
+    }
+
+    private fun updateSlideshowMenu() {
+        if (!::binding.isInitialized) return
+        binding.viewerToolbar.menu.findItem(R.id.action_slideshow)?.setTitle(
+            if (slideshow) R.string.action_slideshow_stop else R.string.action_slideshow_start
+        )
     }
 
     private fun updateNavButtons() {
@@ -258,6 +374,12 @@ class ViewerActivity : AppCompatActivity() {
         binding.nextButton.isEnabled = currentIndex < itemIds.size - 1
         binding.prevButton.alpha = if (binding.prevButton.isEnabled) 1f else 0.35f
         binding.nextButton.alpha = if (binding.nextButton.isEnabled) 1f else 0.35f
+        binding.imageView.onHorizontalFling = if (multiple) { direction ->
+            stopSlideshow()
+            navigate(direction)
+        } else {
+            null
+        }
     }
 
     private fun navigate(delta: Int) {
@@ -284,6 +406,18 @@ class ViewerActivity : AppCompatActivity() {
         )
     }
 
+    private fun shareItem(vaultItem: VaultItem) {
+        lifecycleScope.launch {
+            val result = repository.prepareShare(listOf(vaultItem))
+            val files = result.getOrNull()
+            if (files.isNullOrEmpty()) {
+                Toast.makeText(this@ViewerActivity, R.string.share_failed, Toast.LENGTH_SHORT).show()
+            } else {
+                ShareHelper.share(this@ViewerActivity, files)
+            }
+        }
+    }
+
     private fun requestExport(vaultItem: VaultItem) {
         val hasPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
@@ -308,17 +442,18 @@ class ViewerActivity : AppCompatActivity() {
     private fun confirmDelete(vaultItem: VaultItem) {
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.vault_delete_title)
-            .setMessage(getString(R.string.vault_delete_message, vaultItem.name))
+            .setMessage(getString(R.string.vault_trash_message, vaultItem.name))
             .setNegativeButton(R.string.cancel, null)
-            .setPositiveButton(R.string.delete) { _, _ ->
+            .setPositiveButton(R.string.trash_move) { _, _ ->
                 lifecycleScope.launch {
-                    repository.deleteItems(listOf(vaultItem.id))
-                    Toast.makeText(this@ViewerActivity, R.string.vault_deleted, Toast.LENGTH_SHORT).show()
+                    repository.moveToTrash(listOf(vaultItem.id))
+                    Toast.makeText(this@ViewerActivity, R.string.trashed, Toast.LENGTH_SHORT).show()
                     val removedIndex = itemIds.indexOf(vaultItem.id)
                     if (removedIndex >= 0) itemIds.removeAt(removedIndex)
                     if (itemIds.isEmpty()) {
                         finish()
                     } else {
+                        stopSlideshow()
                         showAt(removedIndex.coerceIn(0, itemIds.size - 1))
                     }
                 }
@@ -337,5 +472,7 @@ class ViewerActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_ITEM_ID = "item_id"
         const val EXTRA_ITEM_IDS = "item_ids"
+        private const val PREFS_PLAYBACK = "vault_playback"
+        private const val SLIDESHOW_DELAY_MS = 3000L
     }
 }

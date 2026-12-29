@@ -8,6 +8,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import androidx.appcompat.widget.AppCompatImageView
+import kotlin.math.abs
 import kotlin.math.min
 
 /**
@@ -24,6 +25,9 @@ class ZoomableImageView @JvmOverloads constructor(
     private var baseScale = 1f
     private var zoom = 1f
 
+    /** Called with +1 (next) or -1 (previous) when the image is swiped horizontally at 1x zoom. */
+    var onHorizontalFling: ((Int) -> Unit)? = null
+
     private val scaleDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -37,9 +41,19 @@ class ZoomableImageView @JvmOverloads constructor(
     private val gestureDetector = GestureDetector(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (zoom > 1.01f) resetMatrix() else applyZoom(2.5f, e.x, e.y)
                 return true
+            }
+
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                if (zoom <= 1.01f && abs(velocityX) > abs(velocityY) && abs(velocityX) > 500f) {
+                    onHorizontalFling?.invoke(if (velocityX < 0f) 1 else -1)
+                    return true
+                }
+                return false
             }
 
             override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {

@@ -8,6 +8,7 @@ import com.redmola.calchider.calc.CalculatorEngine
 import com.redmola.calchider.data.PinManager
 import com.redmola.calchider.databinding.ActivityCalculatorBinding
 import com.redmola.calchider.security.VaultSession
+import com.redmola.calchider.util.BiometricHelper
 import com.redmola.calchider.vault.VaultActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -60,6 +61,7 @@ class CalculatorActivity : AppCompatActivity() {
         binding.btnClear.setOnClickListener { onClear() }
         binding.btnBackspace.setOnClickListener { onBackspace() }
         binding.btnEquals.setOnClickListener { onEquals() }
+        binding.btnEquals.setOnLongClickListener { onEqualsLongClick() }
     }
 
     private fun onDigit(token: String) {
@@ -167,20 +169,56 @@ class CalculatorActivity : AppCompatActivity() {
         val expression = input
         val isPinCandidate = expression.length in PinManager.MIN_LENGTH..PinManager.MAX_LENGTH &&
             expression.all { it.isDigit() }
-        if (isPinCandidate && !pinManager.isDefaultPinInUse()) {
+        if (isPinCandidate) {
+            if (pinManager.isDefaultPinInUse()) {
+                // No custom PIN yet: only the default PIN (or a decoy PIN) opens a vault.
+                if (pinManager.verifySlot(expression) != null) {
+                    pinManager.resetFailures()
+                    openVault(pinManager.verifySlot(expression) ?: VaultSession.SLOT_MAIN)
+                    return
+                }
+                calculate(expression)
+                return
+            }
+            if (!pinManager.couldBePin(expression)) {
+                calculate(expression)
+                return
+            }
+            if (pinManager.remainingLockoutMillis() > 0) {
+                // Too many wrong PINs: behave like a normal calculator until the delay is over.
+                calculate(expression)
+                return
+            }
             verifyingPin = true
             lifecycleScope.launch {
-                val matched = withContext(Dispatchers.Default) { pinManager.verify(expression) }
+                val slot = withContext(Dispatchers.Default) { pinManager.verifySlot(expression) }
                 verifyingPin = false
-                if (matched) openVault() else calculate(expression)
+                if (slot != null) {
+                    pinManager.resetFailures()
+                    openVault(slot)
+                } else {
+                    pinManager.recordFailure()
+                    calculate(expression)
+                }
             }
             return
         }
-        if (isPinCandidate && pinManager.verify(expression)) {
-            openVault()
-            return
-        }
         calculate(expression)
+    }
+
+    /** Long-press on "=" with an empty display opens the biometric prompt when enabled. */
+    private fun onEqualsLongClick(): Boolean {
+        if (input.isNotEmpty() || VaultSession.isUnlocked || !pinManager.isBiometricEnabled()) return false
+        if (!BiometricHelper.isAvailable(this)) return false
+        BiometricHelper.show(
+            this,
+            onSuccess = {
+                pinManager.resetFailures()
+                if (!isFinishing && !isDestroyed) openVault(VaultSession.SLOT_MAIN)
+            },
+            onError = { }
+        )
+        return true
     }
 
     private fun calculate(expression: String) {
@@ -198,8 +236,8 @@ class CalculatorActivity : AppCompatActivity() {
         render()
     }
 
-    private fun openVault() {
-        VaultSession.unlock()
+    private fun openVault(slot: String) {
+        VaultSession.unlock(slot)
         input = ""
         topText = ""
         justEvaluated = false

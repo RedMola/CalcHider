@@ -14,6 +14,14 @@
         android:title="@string/action_sel_category"
         app:showAsAction="never" />
     <item
+        android:id="@+id/action_sel_export"
+        android:title="@string/action_sel_export"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_sel_share"
+        android:title="@string/action_sel_share"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_sel_delete"
         android:title="@string/action_sel_delete"
         app:showAsAction="never" />

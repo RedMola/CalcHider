@@ -5,6 +5,7 @@ import com.redmola.calchider.R
 
 /**
  * Categories assigned to each media item. Stored as a key in the vault index.
+ * Built-in categories use fixed keys; user categories use "custom:<id>".
  */
 object MediaCategory {
     const val PHOTO = "photo"
@@ -12,6 +13,7 @@ object MediaCategory {
     const val SCREENSHOT = "screenshot"
     const val DOWNLOAD = "download"
     const val OTHER = "other"
+    const val CUSTOM_PREFIX = "custom:"
 
     val ALL = listOf(PHOTO, VIDEO, SCREENSHOT, DOWNLOAD, OTHER)
 
@@ -25,6 +27,12 @@ object MediaCategory {
             else -> PHOTO
         }
     }
+
+    fun customKey(id: String): String = CUSTOM_PREFIX + id
+
+    fun isCustom(category: String?): Boolean = category?.startsWith(CUSTOM_PREFIX) == true
+
+    fun customId(category: String): String = category.removePrefix(CUSTOM_PREFIX)
 
     @StringRes
     fun labelRes(category: String?): Int = when (category) {

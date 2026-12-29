@@ -15,7 +15,11 @@ import android.provider.OpenableColumns
 import android.util.LruCache
 import android.util.Size
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
+import com.redmola.calchider.security.BackupCodec
 import com.redmola.calchider.security.CryptoManager
+import com.redmola.calchider.security.VaultCodec
+import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.util.ImageUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -23,24 +27,39 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Stores hidden media as encrypted files in app-private storage.
- * Files: files/vault/<id>.enc and files/vault/<id>.thumb.enc. The index is encrypted too.
+ * Each vault ("main" and the optional "decoy" vault) has its own directory
+ * files/vault[_decoy]/<id>.enc, files/vault[_decoy]/<id>.thumb.enc and encrypted index.
  */
 class VaultRepository private constructor(private val app: Application) {
 
-    private val vaultDir = File(app.filesDir, "vault")
-    private val indexFile = File(app.filesDir, "vault_index.enc")
-    private val tmpDir = File(app.cacheDir, "vault_tmp")
+    data class SourceMeta(
+        val safeName: String,
+        val size: Long,
+        val mimeType: String,
+        val isVideo: Boolean,
+        val isImage: Boolean
+    )
+
+    data class SharedFile(val uri: Uri, val mimeType: String, val name: String)
+
     private val indexMutex = Mutex()
+    private val shareDir = File(app.cacheDir, "share")
 
     private val thumbnailCache = object : LruCache<String, Bitmap>(
         (Runtime.getRuntime().maxMemory() / 1024 / 10).toInt()
@@ -48,57 +67,79 @@ class VaultRepository private constructor(private val app: Application) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
 
-    suspend fun loadIndex(): VaultIndex = withContext(Dispatchers.IO) {
-        indexMutex.withLock { readIndex() }
+    private fun currentSlot(): String = VaultSession.vaultSlot
+
+    private fun vaultDir(slot: String): File =
+        File(app.filesDir, if (slot == VaultSession.SLOT_DECOY) "vault_decoy" else "vault")
+
+    private fun indexFile(slot: String): File =
+        File(app.filesDir, if (slot == VaultSession.SLOT_DECOY) "vault_decoy_index.enc" else "vault_index.enc")
+
+    private fun tmpDir(slot: String): File =
+        File(app.cacheDir, if (slot == VaultSession.SLOT_DECOY) "vault_tmp_decoy" else "vault_tmp")
+
+    private fun cacheKey(slot: String, id: String): String = "$slot/$id"
+
+    suspend fun loadIndex(): VaultIndex {
+        val slot = currentSlot()
+        return withContext(Dispatchers.IO) { indexMutex.withLock { readIndex(slot) } }
     }
 
-    suspend fun loadItems(): List<VaultItem> = withContext(Dispatchers.IO) {
-        indexMutex.withLock { readIndex() }.items.sortedByDescending { it.addedAt }
+    suspend fun loadItems(): List<VaultItem> {
+        val slot = currentSlot()
+        return withContext(Dispatchers.IO) {
+            indexMutex.withLock { readIndex(slot) }.items.filter { it.deletedAt == null }.sortedByDescending { it.addedAt }
+        }
     }
 
-    suspend fun getItem(id: String): VaultItem? = withContext(Dispatchers.IO) {
-        indexMutex.withLock { readIndex() }.items.firstOrNull { it.id == id }
+    suspend fun getItem(id: String, slot: String = currentSlot()): VaultItem? = withContext(Dispatchers.IO) {
+        indexMutex.withLock { readIndex(slot) }.items.firstOrNull { it.id == id }
     }
 
-    // region Folders and categories
+    // region Folders, categories, item edits
 
-    suspend fun createFolder(name: String): Result<VaultFolder> = withContext(Dispatchers.IO) {
-        runCatching {
-            val trimmed = name.trim().take(MAX_FOLDER_NAME_LENGTH)
-            if (trimmed.isEmpty()) throw IllegalArgumentException("Folder name is empty")
-            val folder = VaultFolder(UUID.randomUUID().toString(), trimmed, System.currentTimeMillis())
-            indexMutex.withLock {
-                val index = readIndex()
-                writeIndex(index.copy(folders = index.folders + folder))
+    suspend fun createFolder(name: String): Result<VaultFolder> {
+        val slot = currentSlot()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val trimmed = name.trim().take(MAX_FOLDER_NAME_LENGTH)
+                if (trimmed.isEmpty()) throw IllegalArgumentException("Folder name is empty")
+                val folder = VaultFolder(UUID.randomUUID().toString(), trimmed, System.currentTimeMillis())
+                indexMutex.withLock {
+                    val index = readIndex(slot)
+                    writeIndex(index.copy(folders = index.folders + folder), slot)
+                }
+                folder
             }
-            folder
         }
     }
 
     suspend fun renameFolder(id: String, newName: String) {
+        val slot = currentSlot()
         withContext(Dispatchers.IO) {
             val trimmed = newName.trim().take(MAX_FOLDER_NAME_LENGTH)
             if (trimmed.isEmpty()) return@withContext
             indexMutex.withLock {
-                val index = readIndex()
+                val index = readIndex(slot)
                 writeIndex(
-                    index.copy(
-                        folders = index.folders.map { if (it.id == id) it.copy(name = trimmed) else it }
-                    )
+                    index.copy(folders = index.folders.map { if (it.id == id) it.copy(name = trimmed) else it }),
+                    slot
                 )
             }
         }
     }
 
     suspend fun deleteFolder(id: String) {
+        val slot = currentSlot()
         withContext(Dispatchers.IO) {
             indexMutex.withLock {
-                val index = readIndex()
+                val index = readIndex(slot)
                 writeIndex(
-                    VaultIndex(
+                    index.copy(
                         items = index.items.map { if (it.folderId == id) it.copy(folderId = null) else it },
                         folders = index.folders.filterNot { it.id == id }
-                    )
+                    ),
+                    slot
                 )
             }
         }
@@ -106,14 +147,14 @@ class VaultRepository private constructor(private val app: Application) {
 
     suspend fun moveItems(ids: Collection<String>, folderId: String?) {
         if (ids.isEmpty()) return
+        val slot = currentSlot()
         withContext(Dispatchers.IO) {
             indexMutex.withLock {
-                val index = readIndex()
+                val index = readIndex(slot)
                 val target = folderId?.takeIf { id -> index.folders.any { it.id == id } }
                 writeIndex(
-                    index.copy(
-                        items = index.items.map { if (it.id in ids) it.copy(folderId = target) else it }
-                    )
+                    index.copy(items = index.items.map { if (it.id in ids) it.copy(folderId = target) else it }),
+                    slot
                 )
             }
         }
@@ -121,13 +162,13 @@ class VaultRepository private constructor(private val app: Application) {
 
     suspend fun updateCategoryFor(ids: Collection<String>, category: String) {
         if (ids.isEmpty()) return
+        val slot = currentSlot()
         withContext(Dispatchers.IO) {
             indexMutex.withLock {
-                val index = readIndex()
+                val index = readIndex(slot)
                 writeIndex(
-                    index.copy(
-                        items = index.items.map { if (it.id in ids) it.copy(category = category) else it }
-                    )
+                    index.copy(items = index.items.map { if (it.id in ids) it.copy(category = category) else it }),
+                    slot
                 )
             }
         }
@@ -135,72 +176,225 @@ class VaultRepository private constructor(private val app: Application) {
 
     suspend fun updateFavorite(ids: Collection<String>, favorite: Boolean) {
         if (ids.isEmpty()) return
+        val slot = currentSlot()
         withContext(Dispatchers.IO) {
             indexMutex.withLock {
-                val index = readIndex()
+                val index = readIndex(slot)
                 writeIndex(
-                    index.copy(
-                        items = index.items.map { if (it.id in ids) it.copy(favorite = favorite) else it }
-                    )
+                    index.copy(items = index.items.map { if (it.id in ids) it.copy(favorite = favorite) else it }),
+                    slot
                 )
             }
         }
     }
 
-    suspend fun deleteItems(ids: Collection<String>) {
-        if (ids.isEmpty()) return
+    suspend fun renameItem(id: String, newName: String): Boolean {
+        val slot = currentSlot()
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return false
+        val safe = sanitizeName(trimmed)
+        return withContext(Dispatchers.IO) {
+            indexMutex.withLock {
+                val index = readIndex(slot)
+                if (index.items.none { it.id == id }) return@withLock false
+                writeIndex(index.copy(items = index.items.map { if (it.id == id) it.copy(name = safe) else it }), slot)
+                true
+            }
+        }
+    }
+
+    suspend fun addCategory(name: String): Result<VaultCategory> {
+        val slot = currentSlot()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val trimmed = name.trim().take(MAX_CATEGORY_NAME_LENGTH)
+                if (trimmed.isEmpty()) throw IllegalArgumentException("Category name is empty")
+                val category = VaultCategory(UUID.randomUUID().toString(), trimmed)
+                indexMutex.withLock {
+                    val index = readIndex(slot)
+                    writeIndex(index.copy(categories = index.categories + category), slot)
+                }
+                category
+            }
+        }
+    }
+
+    suspend fun renameCategory(id: String, newName: String) {
+        val slot = currentSlot()
+        withContext(Dispatchers.IO) {
+            val trimmed = newName.trim().take(MAX_CATEGORY_NAME_LENGTH)
+            if (trimmed.isEmpty()) return@withContext
+            indexMutex.withLock {
+                val index = readIndex(slot)
+                writeIndex(
+                    index.copy(categories = index.categories.map { if (it.id == id) it.copy(name = trimmed) else it }),
+                    slot
+                )
+            }
+        }
+    }
+
+    suspend fun deleteCategory(id: String) {
+        val slot = currentSlot()
+        val key = MediaCategory.customKey(id)
         withContext(Dispatchers.IO) {
             indexMutex.withLock {
-                val index = readIndex()
-                writeIndex(index.copy(items = index.items.filterNot { it.id in ids }))
-            }
-            ids.forEach { id ->
-                File(vaultDir, "$id.enc").delete()
-                File(vaultDir, "$id.thumb.enc").delete()
-                deleteTemps(id)
-                thumbnailCache.remove(id)
+                val index = readIndex(slot)
+                writeIndex(
+                    index.copy(
+                        items = index.items.map { if (it.category == key) it.copy(category = MediaCategory.OTHER) else it },
+                        categories = index.categories.filterNot { it.id == id }
+                    ),
+                    slot
+                )
             }
         }
     }
 
     // endregion
 
-    suspend fun importUri(
-        uri: Uri,
-        folderId: String?,
-        onProgress: ((copiedBytes: Long, totalBytes: Long) -> Unit)? = null
-    ): Result<VaultItem> = withContext(Dispatchers.IO) {
-        runCatching { importUriInternal(uri, folderId, onProgress) }
+    // region Trash
+
+    suspend fun moveToTrash(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val slot = currentSlot()
+        val now = System.currentTimeMillis()
+        withContext(Dispatchers.IO) {
+            indexMutex.withLock {
+                val index = readIndex(slot)
+                writeIndex(
+                    index.copy(items = index.items.map { if (it.id in ids && it.deletedAt == null) it.copy(deletedAt = now) else it }),
+                    slot
+                )
+            }
+        }
     }
 
-    private suspend fun importUriInternal(
-        uri: Uri,
-        folderId: String?,
-        onProgress: ((Long, Long) -> Unit)?
-    ): VaultItem {
+    suspend fun restoreItems(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val slot = currentSlot()
+        withContext(Dispatchers.IO) {
+            indexMutex.withLock {
+                val index = readIndex(slot)
+                val folderIds = index.folders.map { it.id }.toSet()
+                writeIndex(
+                    index.copy(
+                        items = index.items.map { item ->
+                            if (item.id in ids) {
+                                item.copy(
+                                    deletedAt = null,
+                                    folderId = item.folderId?.takeIf { it in folderIds }
+                                )
+                            } else {
+                                item
+                            }
+                        }
+                    ),
+                    slot
+                )
+            }
+        }
+    }
+
+    /** Permanently deletes items that have been in the trash longer than the retention period. */
+    suspend fun purgeExpiredTrash(slot: String = currentSlot()): Int {
+        val now = System.currentTimeMillis()
+        return withContext(Dispatchers.IO) {
+            val removed = indexMutex.withLock {
+                val index = readIndex(slot)
+                val expired = index.items.filter { it.deletedAt != null && it.deletedAt <= now - TRASH_RETENTION_MS }
+                if (expired.isEmpty()) return@withLock emptyList<VaultItem>()
+                val expiredIds = expired.map { it.id }.toSet()
+                writeIndex(index.copy(items = index.items.filterNot { it.id in expiredIds }), slot)
+                expired
+            }
+            removed.forEach { deleteItemFiles(slot, it.id) }
+            removed.size
+        }
+    }
+
+    suspend fun emptyTrash(): Int {
+        val slot = currentSlot()
+        return withContext(Dispatchers.IO) {
+            val removed = indexMutex.withLock {
+                val index = readIndex(slot)
+                val trashed = index.items.filter { it.deletedAt != null }
+                if (trashed.isEmpty()) return@withLock emptyList<VaultItem>()
+                writeIndex(index.copy(items = index.items.filter { it.deletedAt == null }), slot)
+                trashed
+            }
+            removed.forEach { deleteItemFiles(slot, it.id) }
+            removed.size
+        }
+    }
+
+    private fun deleteItemFiles(slot: String, id: String) {
+        File(vaultDir(slot), "$id.enc").delete()
+        File(vaultDir(slot), "$id.thumb.enc").delete()
+        deleteTemps(slot, id)
+        thumbnailCache.remove(cacheKey(slot, id))
+    }
+
+    // endregion
+
+    // region Import, duplicates, thumbnails
+
+    suspend fun inspectSource(uri: Uri): SourceMeta = withContext(Dispatchers.IO) { resolveMeta(uri) }
+
+    suspend fun findDuplicate(name: String, size: Long, slot: String = currentSlot()): VaultItem? {
+        if (size <= 0) return null
+        return withContext(Dispatchers.IO) {
+            indexMutex.withLock { readIndex(slot) }.items.firstOrNull {
+                it.deletedAt == null && it.name == name && it.size == size
+            }
+        }
+    }
+
+    private fun resolveMeta(uri: Uri): SourceMeta {
         val resolver = app.contentResolver
         val (displayName, declaredSize) = queryNameAndSize(uri)
         val mimeType = resolver.getType(uri) ?: guessMimeType(displayName) ?: "application/octet-stream"
         val isVideo = mimeType.startsWith("video/")
         val isImage = mimeType.startsWith("image/")
         val safeName = sanitizeName(displayName ?: defaultName(isVideo, isImage, mimeType))
+        return SourceMeta(safeName, declaredSize, mimeType, isVideo, isImage)
+    }
+
+    suspend fun importUri(
+        uri: Uri,
+        folderId: String?,
+        slot: String = currentSlot(),
+        onProgress: ((copiedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): Result<VaultItem> = withContext(Dispatchers.IO) {
+        runCatching { importUriInternal(uri, folderId, slot, onProgress) }
+    }
+
+    private suspend fun importUriInternal(
+        uri: Uri,
+        folderId: String?,
+        slot: String,
+        onProgress: ((Long, Long) -> Unit)?
+    ): VaultItem {
+        val resolver = app.contentResolver
+        val meta = resolveMeta(uri)
         val id = UUID.randomUUID().toString()
-        vaultDir.mkdirs()
-        val partialFile = File(vaultDir, "$id.part")
-        val dataFile = File(vaultDir, "$id.enc")
-        val thumbFile = File(vaultDir, "$id.thumb.enc")
+        val dir = vaultDir(slot)
+        dir.mkdirs()
+        val partialFile = File(dir, "$id.part")
+        val dataFile = File(dir, "$id.enc")
+        val thumbFile = File(dir, "$id.thumb.enc")
         try {
             var importedBytes = 0L
             resolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(partialFile).use { output ->
                     importedBytes = CryptoManager.encrypt(input, output) { copied ->
-                        onProgress?.invoke(copied, declaredSize)
+                        onProgress?.invoke(copied, meta.size)
                     }
                 }
             } ?: throw IOException("파일을 읽을 수 없습니다")
             if (!partialFile.renameTo(dataFile)) throw IOException("파일을 저장할 수 없습니다")
             val thumbnail = try {
-                createThumbnail(uri, isVideo, isImage)
+                createThumbnail(uri, meta.isVideo, meta.isImage)
             } catch (t: Throwable) {
                 // A thumbnail is optional. Never fail the import because of it (e.g. out of memory).
                 null
@@ -210,19 +404,19 @@ class VaultRepository private constructor(private val app: Application) {
             }
             val item = VaultItem(
                 id = id,
-                name = safeName,
-                mimeType = mimeType,
-                size = if (importedBytes > 0) importedBytes else max(0L, dataFile.length() - FILE_OVERHEAD_BYTES),
+                name = meta.safeName,
+                mimeType = meta.mimeType,
+                size = if (importedBytes > 0) importedBytes else max(0L, dataFile.length() - VaultCodec.HEADER_V3_BYTES),
                 addedAt = System.currentTimeMillis(),
-                isVideo = isVideo,
+                isVideo = meta.isVideo,
                 folderId = null,
-                category = MediaCategory.forImport(isVideo, isImage, safeName)
+                category = MediaCategory.forImport(meta.isVideo, meta.isImage, meta.safeName)
             )
             indexMutex.withLock {
-                val index = readIndex()
+                val index = readIndex(slot)
                 val targetFolder = folderId?.takeIf { idToCheck -> index.folders.any { it.id == idToCheck } }
                 val stored = item.copy(folderId = targetFolder)
-                writeIndex(index.copy(items = index.items + stored))
+                writeIndex(index.copy(items = index.items + stored), slot)
             }
             return item
         } catch (t: Throwable) {
@@ -233,41 +427,96 @@ class VaultRepository private constructor(private val app: Application) {
         }
     }
 
-    suspend fun loadThumbnail(id: String): Bitmap? = withContext(Dispatchers.IO) {
-        thumbnailCache.get(id)?.let { return@withContext it }
-        val thumbFile = File(vaultDir, "$id.thumb.enc")
+    suspend fun loadThumbnail(id: String, slot: String = currentSlot()): Bitmap? = withContext(Dispatchers.IO) {
+        val key = cacheKey(slot, id)
+        thumbnailCache.get(key)?.let { return@withContext it }
+        val thumbFile = File(vaultDir(slot), "$id.thumb.enc")
         if (!thumbFile.exists()) return@withContext null
         val bitmap = runCatching {
             val bytes = CryptoManager.decryptBytes(thumbFile.readBytes())
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
         }.getOrNull() ?: return@withContext null
-        thumbnailCache.put(id, bitmap)
+        thumbnailCache.put(key, bitmap)
         bitmap
     }
 
-    suspend fun decryptToTemp(item: VaultItem): File = withContext(Dispatchers.IO) {
-        val dataFile = File(vaultDir, "${item.id}.enc")
+    // endregion
+
+    // region Open, delete and export
+
+    suspend fun decryptToTemp(item: VaultItem, slot: String = currentSlot()): File = withContext(Dispatchers.IO) {
+        val dataFile = File(vaultDir(slot), "${item.id}.enc")
         if (!dataFile.exists()) throw IOException("파일을 찾을 수 없습니다")
-        deleteTemps(item.id)
-        decryptToFile(item.id, dataFile, tmpDir, extensionFor(item.mimeType, item.name))
+        deleteTemps(slot, item.id)
+        decryptToFile(slot, item.id, dataFile, tmpDir(slot), extensionFor(item.mimeType, item.name))
     }
 
     suspend fun delete(item: VaultItem) {
         deleteItems(listOf(item.id))
     }
 
-    suspend fun exportToGallery(item: VaultItem): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val temp = decryptToTemp(item)
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    exportToMediaStore(item, temp)
-                } else {
-                    exportLegacy(item, temp)
-                }
-            } finally {
-                temp.delete()
+    /** Permanently deletes items (files and index entries). Use [moveToTrash] for normal deletes. */
+    suspend fun deleteItems(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val slot = currentSlot()
+        withContext(Dispatchers.IO) {
+            indexMutex.withLock {
+                val index = readIndex(slot)
+                writeIndex(index.copy(items = index.items.filterNot { it.id in ids }), slot)
             }
+            ids.forEach { id -> deleteItemFiles(slot, id) }
+        }
+    }
+
+    suspend fun exportToGallery(item: VaultItem, slot: String = currentSlot()): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val temp = decryptToTemp(item, slot)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        exportToMediaStore(item, temp)
+                    } else {
+                        exportLegacy(item, temp)
+                    }
+                } finally {
+                    temp.delete()
+                }
+            }
+        }
+
+    /** Decrypts items into the shared cache folder and returns content URIs for sharing. */
+    suspend fun prepareShare(items: List<VaultItem>, slot: String = currentSlot()): Result<List<SharedFile>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                shareDir.deleteRecursively()
+                shareDir.mkdirs()
+                val used = HashSet<String>()
+                val result = ArrayList<SharedFile>()
+                for (item in items) {
+                    val temp = decryptToTemp(item, slot)
+                    try {
+                        val name = uniqueName(item.name, used)
+                        val target = File(shareDir, name)
+                        temp.inputStream().use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+                        val uri = FileProvider.getUriForFile(app, "${app.packageName}.files", target)
+                        result.add(SharedFile(uri, item.mimeType, name))
+                    } finally {
+                        temp.delete()
+                    }
+                }
+                result
+            }
+        }
+
+    private fun uniqueName(name: String, used: MutableSet<String>): String {
+        if (used.add(name)) return name
+        val base = name.substringBeforeLast('.', name)
+        val ext = name.substringAfterLast('.', "")
+        var counter = 1
+        while (true) {
+            val candidate = if (ext.isEmpty()) "$base (${counter})" else "$base (${counter}).$ext"
+            if (used.add(candidate)) return candidate
+            counter++
         }
     }
 
@@ -322,40 +571,200 @@ class VaultRepository private constructor(private val app: Application) {
     }
 
     fun cleanupTemps() {
-        tmpDir.deleteRecursively()
-        vaultDir.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() }
+        for (slot in arrayOf(VaultSession.SLOT_MAIN, VaultSession.SLOT_DECOY)) {
+            tmpDir(slot).deleteRecursively()
+            vaultDir(slot).listFiles()?.filter { it.name.endsWith(".part") || it.name.endsWith(".tmp") }?.forEach { it.delete() }
+        }
+        shareDir.deleteRecursively()
     }
 
-    private fun deleteTemps(id: String) {
-        tmpDir.listFiles()?.filter { it.name.startsWith(id) }?.forEach { it.delete() }
+    private fun deleteTemps(slot: String, id: String) {
+        tmpDir(slot).listFiles()?.filter { it.name.startsWith(id) }?.forEach { it.delete() }
     }
+
+    // endregion
+
+    // region Backup and restore
+
+    /** Streams the whole vault (index, files, thumbnails) into an encrypted backup. */
+    suspend fun createBackup(output: OutputStream, password: String, slot: String = currentSlot()): Result<Int> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val index = indexMutex.withLock { readIndex(slot) }
+                val json = indexToJson(index).toByteArray(Charsets.UTF_8)
+                BackupPayloadInputStream(json, index.items, vaultDir(slot)).use { payload ->
+                    BackupCodec.encrypt(payload, output, password)
+                }
+                output.flush()
+                index.items.size
+            }
+        }
+
+    /** Replaces the vault in [slot] with the contents of an encrypted backup. Returns item count. */
+    suspend fun restoreBackup(input: InputStream, password: String, slot: String = currentSlot()): Result<Int> =
+        withContext(Dispatchers.IO) {
+            val tmp = File(app.cacheDir, "backup_restore_$slot.bin")
+            val restoreDir = File(app.filesDir, "vault_restore_$slot")
+            val result = runCatching {
+                tmp.delete()
+                restoreDir.deleteRecursively()
+                FileOutputStream(tmp).use { out -> BackupCodec.decrypt(input, out, password) }
+                val index = DataInputStream(BufferedInputStream(FileInputStream(tmp))).use { din ->
+                    val indexLen = din.readInt()
+                    if (indexLen <= 0 || indexLen > MAX_BACKUP_INDEX_BYTES) throw IOException("백업 파일이 손상되었습니다")
+                    val indexBytes = ByteArray(indexLen)
+                    din.readFully(indexBytes)
+                    val parsed = parseIndexJson(String(indexBytes, Charsets.UTF_8).trim())
+                    restoreDir.mkdirs()
+                    for (item in parsed.items) {
+                        if (!isSafeId(item.id)) throw IOException("백업 파일이 손상되었습니다")
+                        val dataLen = din.readLong()
+                        if (dataLen < 0) throw IOException("백업 파일이 손상되었습니다")
+                        copyExact(din, File(restoreDir, "${item.id}.enc"), dataLen)
+                        when (val flag = din.read()) {
+                            0 -> Unit
+                            1 -> {
+                                val thumbLen = din.readInt()
+                                if (thumbLen !in 0..MAX_BACKUP_THUMB_BYTES) throw IOException("백업 파일이 손상되었습니다")
+                                copyExact(din, File(restoreDir, "${item.id}.thumb.enc"), thumbLen.toLong())
+                            }
+                            else -> throw IOException("백업 파일이 손상되었습니다")
+                        }
+                    }
+                    parsed
+                }
+                indexMutex.withLock {
+                    val dir = vaultDir(slot)
+                    dir.deleteRecursively()
+                    dir.mkdirs()
+                    restoreDir.listFiles()?.forEach { child -> child.renameTo(File(dir, child.name)) }
+                    restoreDir.deleteRecursively()
+                    writeIndex(index, slot)
+                }
+                tmpDir(slot).deleteRecursively()
+                thumbnailCache.evictAll()
+                index.items.size
+            }
+            tmp.delete()
+            restoreDir.deleteRecursively()
+            result
+        }
+
+    private fun isSafeId(id: String): Boolean = id.isNotEmpty() && id.length <= 64 && id.all {
+        it.isLetterOrDigit() || it == '-' || it == '_'
+    }
+
+    private fun copyExact(input: InputStream, target: File, length: Long) {
+        var remaining = length
+        val buffer = ByteArray(64 * 1024)
+        FileOutputStream(target).use { out ->
+            while (remaining > 0) {
+                val wanted = min(buffer.size.toLong(), remaining).toInt()
+                val read = input.read(buffer, 0, wanted)
+                if (read < 0) throw IOException("백업 파일이 손상되었습니다")
+                out.write(buffer, 0, read)
+                remaining -= read
+            }
+        }
+    }
+
+    /** Streams [indexJson] followed by each item's encrypted file and thumbnail. */
+    private class BackupPayloadInputStream(
+        indexJson: ByteArray,
+        items: List<VaultItem>,
+        private val vaultDir: File
+    ) : InputStream() {
+        private val iterator: Iterator<InputStream>
+        private var current: InputStream? = null
+
+        init {
+            val header = ByteArrayOutputStream().apply {
+                write(VaultCodec.intToBytes(indexJson.size))
+                write(indexJson)
+            }.toByteArray()
+            val sequence = sequence<InputStream> {
+                yield(ByteArrayInputStream(header))
+                for (item in items) {
+                    val dataFile = File(vaultDir, "${item.id}.enc")
+                    if (!dataFile.exists()) throw IOException("파일을 찾을 수 없습니다: ${item.name}")
+                    yield(ByteArrayInputStream(longToBytes(dataFile.length())))
+                    yield(FileInputStream(dataFile))
+                    val thumbFile = File(vaultDir, "${item.id}.thumb.enc")
+                    if (thumbFile.exists()) {
+                        yield(ByteArrayInputStream(byteArrayOf(1)))
+                        yield(ByteArrayInputStream(VaultCodec.intToBytes(thumbFile.length().toInt())))
+                        yield(FileInputStream(thumbFile))
+                    } else {
+                        yield(ByteArrayInputStream(byteArrayOf(0)))
+                    }
+                }
+            }
+            iterator = sequence.iterator()
+        }
+
+        private fun nextStream(): InputStream? = if (iterator.hasNext()) iterator.next() else null
+
+        override fun read(): Int {
+            val single = ByteArray(1)
+            val read = read(single, 0, 1)
+            return if (read <= 0) -1 else single[0].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            while (true) {
+                val stream = current
+                if (stream != null) {
+                    val read = stream.read(b, off, len)
+                    if (read >= 0) return read
+                    runCatching { stream.close() }
+                    current = null
+                }
+                current = nextStream() ?: return -1
+            }
+        }
+
+        override fun close() {
+            runCatching { current?.close() }
+            current = null
+        }
+
+        private fun longToBytes(value: Long): ByteArray =
+            ByteArray(8) { i -> (value ushr ((7 - i) * 8)).toByte() }
+    }
+
+    // endregion
 
     // region Index persistence
 
-    private fun readIndex(): VaultIndex {
-        if (!indexFile.exists()) return VaultIndex()
+    private fun readIndex(slot: String): VaultIndex {
+        val file = indexFile(slot)
+        if (!file.exists()) return VaultIndex()
         return runCatching {
-            val json = String(CryptoManager.decryptBytes(indexFile.readBytes()), Charsets.UTF_8).trim()
-            if (json.startsWith("[")) {
-                // Old index format: a plain array of items without folders or categories.
-                return VaultIndex(items = parseItems(JSONArray(json)))
-            }
-            val root = JSONObject(json)
-            val items = parseItems(root.optJSONArray("items") ?: JSONArray())
-            val foldersArray = root.optJSONArray("folders") ?: JSONArray()
-            val folders = ArrayList<VaultFolder>(foldersArray.length())
-            for (i in 0 until foldersArray.length()) {
-                val obj = foldersArray.getJSONObject(i)
-                folders.add(
-                    VaultFolder(
-                        id = obj.getString("id"),
-                        name = obj.getString("name"),
-                        createdAt = obj.optLong("createdAt")
-                    )
-                )
-            }
-            VaultIndex(items = items, folders = folders.sortedBy { it.createdAt })
+            parseIndexJson(String(CryptoManager.decryptBytes(file.readBytes()), Charsets.UTF_8).trim())
         }.getOrDefault(VaultIndex())
+    }
+
+    private fun parseIndexJson(json: String): VaultIndex {
+        if (json.startsWith("[")) {
+            // Old index format: a plain array of items without folders or categories.
+            return VaultIndex(items = parseItems(JSONArray(json)))
+        }
+        val root = JSONObject(json)
+        val items = parseItems(root.optJSONArray("items") ?: JSONArray())
+        val foldersArray = root.optJSONArray("folders") ?: JSONArray()
+        val folders = ArrayList<VaultFolder>(foldersArray.length())
+        for (i in 0 until foldersArray.length()) {
+            val obj = foldersArray.getJSONObject(i)
+            folders.add(VaultFolder(id = obj.getString("id"), name = obj.getString("name"), createdAt = obj.optLong("createdAt")))
+        }
+        val categoriesArray = root.optJSONArray("categories") ?: JSONArray()
+        val categories = ArrayList<VaultCategory>(categoriesArray.length())
+        for (i in 0 until categoriesArray.length()) {
+            val obj = categoriesArray.getJSONObject(i)
+            categories.add(VaultCategory(id = obj.getString("id"), name = obj.getString("name")))
+        }
+        return VaultIndex(items = items, folders = folders.sortedBy { it.createdAt }, categories = categories)
     }
 
     private fun parseItems(array: JSONArray): List<VaultItem> {
@@ -367,6 +776,11 @@ class VaultRepository private constructor(private val app: Application) {
                 if (isVideo) MediaCategory.VIDEO else MediaCategory.PHOTO
             }
             val folderId = if (obj.isNull("folder")) null else obj.optString("folder").takeIf { it.isNotEmpty() }
+            val deletedAt = if (obj.has("deletedAt") && !obj.isNull("deletedAt")) {
+                obj.optLong("deletedAt").takeIf { it > 0 }
+            } else {
+                null
+            }
             items.add(
                 VaultItem(
                     id = obj.getString("id"),
@@ -377,14 +791,15 @@ class VaultRepository private constructor(private val app: Application) {
                     isVideo = isVideo,
                     folderId = folderId,
                     category = category,
-                    favorite = obj.optBoolean("favorite")
+                    favorite = obj.optBoolean("favorite"),
+                    deletedAt = deletedAt
                 )
             )
         }
         return items
     }
 
-    private fun writeIndex(index: VaultIndex) {
+    private fun indexToJson(index: VaultIndex): String {
         val itemsArray = JSONArray()
         index.items.forEach { item ->
             itemsArray.put(
@@ -398,6 +813,7 @@ class VaultRepository private constructor(private val app: Application) {
                     put("folder", item.folderId ?: JSONObject.NULL)
                     put("category", item.category)
                     put("favorite", item.favorite)
+                    if (item.deletedAt != null) put("deletedAt", item.deletedAt) else put("deletedAt", JSONObject.NULL)
                 }
             )
         }
@@ -411,22 +827,39 @@ class VaultRepository private constructor(private val app: Application) {
                 }
             )
         }
+        val categoriesArray = JSONArray()
+        index.categories.forEach { category ->
+            categoriesArray.put(
+                JSONObject().apply {
+                    put("id", category.id)
+                    put("name", category.name)
+                }
+            )
+        }
         val root = JSONObject().apply {
             put("items", itemsArray)
             put("folders", foldersArray)
+            put("categories", categoriesArray)
         }
-        val bytes = CryptoManager.encryptBytes(root.toString().toByteArray(Charsets.UTF_8))
-        val temp = File(app.filesDir, "vault_index.tmp")
+        return root.toString()
+    }
+
+    private fun writeIndex(index: VaultIndex, slot: String) {
+        val bytes = CryptoManager.encryptBytes(indexToJson(index).toByteArray(Charsets.UTF_8))
+        val temp = File(app.filesDir, if (slot == VaultSession.SLOT_DECOY) "vault_decoy_index.tmp" else "vault_index.tmp")
         temp.writeBytes(bytes)
-        if (!temp.renameTo(indexFile)) {
-            indexFile.writeBytes(bytes)
+        val target = indexFile(slot)
+        if (!temp.renameTo(target)) {
+            target.writeBytes(bytes)
             temp.delete()
         }
     }
 
     // endregion
 
-    private fun decryptToFile(id: String, dataFile: File, targetDir: File, extension: String): File {
+    // region Media helpers
+
+    private fun decryptToFile(slot: String, id: String, dataFile: File, targetDir: File, extension: String): File {
         targetDir.mkdirs()
         val target = File(targetDir, "$id$extension")
         try {
@@ -542,7 +975,8 @@ class VaultRepository private constructor(private val app: Application) {
 
     private fun sanitizeName(name: String): String {
         val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").trim()
-        return cleaned.ifEmpty { "media" }.take(120)
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return "media"
+        return cleaned.take(120)
     }
 
     private fun defaultName(isVideo: Boolean, isImage: Boolean, mimeType: String): String {
@@ -602,11 +1036,16 @@ class VaultRepository private constructor(private val app: Application) {
         }
     }
 
+    // endregion
+
     companion object {
         private const val THUMBNAIL_MAX = 512
-        // V2 file header: magic(4) + wrapIv(12) + wrappedKey(48) + dataIv(12) + GCM tag(16)
-        private const val FILE_OVERHEAD_BYTES = 4L + 12L + 48L + 12L + 16L
         private const val MAX_FOLDER_NAME_LENGTH = 40
+        private const val MAX_CATEGORY_NAME_LENGTH = 30
+        const val TRASH_RETENTION_DAYS = 30
+        const val TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24L * 60L * 60L * 1000L
+        private const val MAX_BACKUP_INDEX_BYTES = 32 * 1024 * 1024
+        private const val MAX_BACKUP_THUMB_BYTES = 16 * 1024 * 1024
 
         @Volatile
         private var instance: VaultRepository? = null
