@@ -1,15 +1,24 @@
 package com.redmola.calchider.vault
 
+import android.Manifest
+import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.Intent
+import android.content.IntentSender
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.view.LayoutInflater
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
@@ -34,10 +43,40 @@ class VaultActivity : AppCompatActivity() {
     private lateinit var adapter: MediaAdapter
     private var importing = false
 
-    private val pickMedia = registerForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(MAX_PICK_COUNT)
-    ) { uris ->
-        if (uris.isNotEmpty()) importMedia(uris)
+    private var deleteBatchMode = false
+    private var deleteTotal = 0
+    private var deleteSuccess = 0
+    private val deleteQueue = ArrayDeque<Uri>()
+    private var deleteFinishedCallback: ((Int) -> Unit)? = null
+
+    private val pickerResult = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uris = result.data?.let {
+                IntentCompat.getParcelableArrayListExtra(it, PickerActivity.EXTRA_URIS, Uri::class.java)
+            }.orEmpty()
+            if (uris.isNotEmpty()) importMedia(uris)
+        }
+    }
+
+    private val mediaPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (hasMediaAccess()) openPickerScreen()
+        else Toast.makeText(this, R.string.permission_media_required, Toast.LENGTH_LONG).show()
+    }
+
+    private val deleteSender = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (deleteBatchMode) {
+            val deleted = if (result.resultCode == Activity.RESULT_OK) deleteTotal else 0
+            finishDeletion(deleted)
+        } else {
+            if (result.resultCode == Activity.RESULT_OK) deleteSuccess++
+            continueDeletion()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,11 +149,58 @@ class VaultActivity : AppCompatActivity() {
         }
     }
 
+    // region Picker and import
+
     private fun launchPicker() {
         if (importing) return
-        VaultSession.enterExternalFlow()
-        pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+        if (hasMediaAccess()) {
+            openPickerScreen()
+        } else {
+            VaultSession.enterExternalFlow()
+            mediaPermissions.launch(requiredMediaPermissions())
+        }
     }
+
+    private fun openPickerScreen() {
+        pickerResult.launch(Intent(this, PickerActivity::class.java))
+    }
+
+    private fun requiredMediaPermissions(): Array<String> = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        )
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO
+        )
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        )
+        else -> arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        )
+    }
+
+    private fun hasMediaAccess(): Boolean = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            isGranted(Manifest.permission.READ_MEDIA_IMAGES) ||
+                isGranted(Manifest.permission.READ_MEDIA_VIDEO) ||
+                isGranted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+            isGranted(Manifest.permission.READ_MEDIA_IMAGES) ||
+                isGranted(Manifest.permission.READ_MEDIA_VIDEO)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+            isGranted(Manifest.permission.READ_EXTERNAL_STORAGE)
+        else ->
+            isGranted(Manifest.permission.READ_EXTERNAL_STORAGE) &&
+                isGranted(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+
+    private fun isGranted(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
     private fun importMedia(uris: List<Uri>) {
         importing = true
@@ -123,6 +209,7 @@ class VaultActivity : AppCompatActivity() {
         lifecycleScope.launch {
             var success = 0
             var failure = 0
+            val importedUris = ArrayList<Uri>()
             for (uri in uris) {
                 binding.progressText.text = resources.getQuantityString(
                     R.plurals.vault_importing,
@@ -131,20 +218,102 @@ class VaultActivity : AppCompatActivity() {
                     uris.size
                 )
                 val result = repository.importUri(uri)
-                if (result.isSuccess) success++ else failure++
+                if (result.isSuccess) {
+                    success++
+                    importedUris.add(uri)
+                } else {
+                    failure++
+                }
             }
-            importing = false
-            binding.addFab.isEnabled = true
-            binding.progressOverlay.isVisible = false
-            refresh()
-            val message = if (failure == 0 && success > 0) {
-                resources.getQuantityString(R.plurals.vault_import_ok, success, success)
+            if (importedUris.isEmpty()) {
+                finishImport(success, failure, 0)
             } else {
-                getString(R.string.vault_import_partial, success, failure)
+                binding.progressText.text = getString(R.string.vault_deleting_originals)
+                deleteOriginals(importedUris) { deleted ->
+                    finishImport(success, failure, deleted)
+                }
             }
-            Toast.makeText(this@VaultActivity, message, Toast.LENGTH_SHORT).show()
         }
     }
+
+    private fun finishImport(imported: Int, failedImports: Int, deleted: Int) {
+        importing = false
+        binding.addFab.isEnabled = true
+        binding.progressOverlay.isVisible = false
+        refresh()
+        val parts = ArrayList<String>()
+        if (imported > 0) {
+            if (deleted >= imported) {
+                parts.add(resources.getQuantityString(R.plurals.vault_hide_ok, imported, imported))
+            } else {
+                parts.add(getString(R.string.vault_hide_keep_original, imported, imported - deleted))
+            }
+        }
+        if (failedImports > 0) {
+            parts.add(getString(R.string.vault_import_failed, failedImports))
+        }
+        if (parts.isNotEmpty()) {
+            Toast.makeText(this, parts.joinToString(" "), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // endregion
+
+    // region Delete originals from MediaStore
+
+    private fun deleteOriginals(uris: List<Uri>, onFinished: (Int) -> Unit) {
+        deleteFinishedCallback = onFinished
+        deleteTotal = uris.size
+        deleteSuccess = 0
+        deleteQueue.clear()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            deleteBatchMode = true
+            val sender = runCatching {
+                MediaStore.createDeleteRequest(contentResolver, uris).intentSender
+            }.getOrNull()
+            if (sender == null || !launchDeleteSender(sender)) {
+                finishDeletion(0)
+            }
+        } else {
+            deleteBatchMode = false
+            deleteQueue.addAll(uris)
+            continueDeletion()
+        }
+    }
+
+    private fun launchDeleteSender(sender: IntentSender): Boolean {
+        return try {
+            VaultSession.enterExternalFlow()
+            deleteSender.launch(IntentSenderRequest.Builder(sender).build())
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun continueDeletion() {
+        while (deleteQueue.isNotEmpty()) {
+            val uri = deleteQueue.removeFirst()
+            try {
+                val rows = contentResolver.delete(uri, null, null)
+                if (rows > 0) deleteSuccess++
+            } catch (e: RecoverableSecurityException) {
+                // Android 10: the system asks the user to allow the delete.
+                if (launchDeleteSender(e.userAction.actionIntent.intentSender)) return
+            } catch (e: Exception) {
+                // Not allowed to delete this file: the original stays in the gallery.
+            }
+        }
+        finishDeletion(deleteSuccess)
+    }
+
+    private fun finishDeletion(deleted: Int) {
+        val callback = deleteFinishedCallback
+        deleteFinishedCallback = null
+        callback?.invoke(deleted)
+    }
+
+    // endregion
 
     private fun openViewer(item: VaultItem) {
         startActivity(
@@ -214,6 +383,5 @@ class VaultActivity : AppCompatActivity() {
 
     companion object {
         private const val GRID_COLUMNS = 3
-        private const val MAX_PICK_COUNT = 50
     }
 }
