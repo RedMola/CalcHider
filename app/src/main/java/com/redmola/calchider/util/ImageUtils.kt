@@ -1,8 +1,10 @@
 package com.redmola.calchider.util
 
+import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 
@@ -12,11 +14,27 @@ object ImageUtils {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        val longest = maxOf(bounds.outWidth, bounds.outHeight)
-        while (longest / (sample * 2) >= maxDimension) sample *= 2
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, maxDimension) }
         return BitmapFactory.decodeFile(file.absolutePath, options)
+    }
+
+    fun decodeSampledFromUri(resolver: ContentResolver, uri: Uri, maxDimension: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching {
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, maxDimension) }
+        return runCatching {
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        }.getOrNull()
+    }
+
+    private fun sampleSize(width: Int, height: Int, maxDimension: Int): Int {
+        var sample = 1
+        val longest = maxOf(width, height)
+        while (longest / (sample * 2) >= maxDimension) sample *= 2
+        return sample
     }
 
     fun scaleDown(bitmap: Bitmap, maxDimension: Int): Bitmap {
@@ -35,6 +53,21 @@ object ImageUtils {
         } catch (e: Exception) {
             ExifInterface.ORIENTATION_NORMAL
         }
+        return applyOrientation(orientation, bitmap)
+    }
+
+    fun applyExifRotation(resolver: ContentResolver, uri: Uri, bitmap: Bitmap): Bitmap {
+        val orientation = try {
+            resolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (e: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        return applyOrientation(orientation, bitmap)
+    }
+
+    private fun applyOrientation(orientation: Int, bitmap: Bitmap): Bitmap {
         val matrix = Matrix()
         when (orientation) {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)

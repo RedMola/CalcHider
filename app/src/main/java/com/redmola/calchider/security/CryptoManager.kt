@@ -2,20 +2,30 @@ package com.redmola.calchider.security
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.CipherInputStream
 import javax.crypto.CipherOutputStream
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
- * AES-256-GCM encryption with a key held in the Android Keystore.
- * Stream format: 12 byte IV followed by ciphertext and 16 byte GCM tag.
+ * AES-256-GCM encryption with keys protected by the Android Keystore.
+ *
+ * V2 format (current): a random AES-256 data key encrypts the file with a
+ * software cipher (fast for large videos). The data key is wrapped by the
+ * Keystore key. Layout: "CHV2" | wrapIv(12) | wrappedKey(48) | dataIv(12) | ciphertext+tag.
+ *
+ * V1 format (legacy files): iv(12) | ciphertext+tag, encrypted directly by the Keystore key.
+ * Both formats can be read.
  */
 object CryptoManager {
     private const val KEYSTORE = "AndroidKeyStore"
@@ -23,8 +33,13 @@ object CryptoManager {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val IV_LENGTH = 12
     private const val TAG_BITS = 128
+    private const val TAG_BYTES = 16
+    private const val DATA_KEY_BYTES = 32
+    private const val KEY_ALGORITHM = "AES"
+    private val MAGIC_V2 = byteArrayOf('C'.code.toByte(), 'H'.code.toByte(), 'V'.code.toByte(), '2'.code.toByte())
+    private val random = SecureRandom()
 
-    private fun key(): SecretKey {
+    private fun keystoreKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null)
         if (existing is SecretKey) return existing
@@ -40,54 +55,104 @@ object CryptoManager {
     }
 
     @Synchronized
-    private fun encryptCipher(): Cipher {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        return cipher
+    private fun keystoreEncryptCipher(): Cipher {
+        return Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.ENCRYPT_MODE, keystoreKey())
+        }
     }
 
     @Synchronized
-    private fun decryptCipher(iv: ByteArray): Cipher {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, iv))
-        return cipher
+    private fun keystoreDecryptCipher(iv: ByteArray): Cipher {
+        return Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.DECRYPT_MODE, keystoreKey(), GCMParameterSpec(TAG_BITS, iv))
+        }
     }
 
+    private fun dataEncryptCipher(dataKey: ByteArray): Cipher {
+        return Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(dataKey, KEY_ALGORITHM))
+        }
+    }
+
+    private fun dataDecryptCipher(dataKey: ByteArray, iv: ByteArray): Cipher {
+        return Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.DECRYPT_MODE, SecretKeySpec(dataKey, KEY_ALGORITHM), GCMParameterSpec(TAG_BITS, iv))
+        }
+    }
+
+    private fun newDataKey(): ByteArray = ByteArray(DATA_KEY_BYTES).also { random.nextBytes(it) }
+
     fun encrypt(input: InputStream, output: OutputStream) {
-        val cipher = encryptCipher()
-        output.write(cipher.iv)
-        CipherOutputStream(output, cipher).use { stream ->
-            input.use { it.copyTo(stream) }
+        val dataKey = newDataKey()
+        try {
+            val wrapCipher = keystoreEncryptCipher()
+            val wrappedKey = wrapCipher.doFinal(dataKey)
+            output.write(MAGIC_V2)
+            output.write(wrapCipher.iv)
+            output.write(wrappedKey)
+
+            val dataCipher = dataEncryptCipher(dataKey)
+            output.write(dataCipher.iv)
+            CipherOutputStream(output, dataCipher).use { stream ->
+                input.use { it.copyTo(stream) }
+            }
+        } finally {
+            dataKey.fill(0)
         }
     }
 
     fun decrypt(input: InputStream, output: OutputStream) {
-        val iv = input.readExact(IV_LENGTH)
-        val cipher = decryptCipher(iv)
-        CipherInputStream(input, cipher).use { stream ->
-            output.use { stream.copyTo(it) }
+        val first = input.readExact(MAGIC_V2.size)
+        if (first.contentEquals(MAGIC_V2)) {
+            val wrapIv = input.readExact(IV_LENGTH)
+            val wrappedKey = input.readExact(DATA_KEY_BYTES + TAG_BYTES)
+            val dataKey = keystoreDecryptCipher(wrapIv).doFinal(wrappedKey)
+            try {
+                val dataIv = input.readExact(IV_LENGTH)
+                val dataCipher = dataDecryptCipher(dataKey, dataIv)
+                CipherInputStream(input, dataCipher).use { stream ->
+                    output.use { stream.copyTo(it) }
+                }
+            } finally {
+                dataKey.fill(0)
+            }
+        } else {
+            // Legacy V1 format: the first bytes are the start of the IV.
+            val iv = ByteArray(IV_LENGTH)
+            first.copyInto(iv, 0, 0, MAGIC_V2.size)
+            input.readFully(iv, MAGIC_V2.size, IV_LENGTH - MAGIC_V2.size)
+            val cipher = keystoreDecryptCipher(iv)
+            CipherInputStream(input, cipher).use { stream ->
+                output.use { stream.copyTo(it) }
+            }
         }
     }
 
     fun encryptBytes(plain: ByteArray): ByteArray {
-        val cipher = encryptCipher()
-        return cipher.iv + cipher.doFinal(plain)
+        val output = ByteArrayOutputStream(plain.size + 128)
+        encrypt(ByteArrayInputStream(plain), output)
+        return output.toByteArray()
     }
 
     fun decryptBytes(data: ByteArray): ByteArray {
-        if (data.size < IV_LENGTH) throw IOException("Vault data is corrupted")
-        val iv = data.copyOfRange(0, IV_LENGTH)
-        return decryptCipher(iv).doFinal(data, IV_LENGTH, data.size - IV_LENGTH)
+        if (data.size < MAGIC_V2.size) throw IOException("Vault data is corrupted")
+        val output = ByteArrayOutputStream(data.size)
+        decrypt(ByteArrayInputStream(data), output)
+        return output.toByteArray()
     }
 
     private fun InputStream.readExact(count: Int): ByteArray {
         val buffer = ByteArray(count)
+        readFully(buffer, 0, count)
+        return buffer
+    }
+
+    private fun InputStream.readFully(buffer: ByteArray, offset: Int, count: Int) {
         var read = 0
         while (read < count) {
-            val got = read(buffer, read, count - read)
+            val got = read(buffer, offset + read, count - read)
             if (got < 0) throw IOException("Vault file is corrupted")
             read += got
         }
-        return buffer
     }
 }

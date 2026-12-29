@@ -13,6 +13,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.LruCache
+import android.util.Size
 import com.redmola.calchider.security.CryptoManager
 import com.redmola.calchider.util.ImageUtils
 import kotlinx.coroutines.Dispatchers
@@ -150,14 +151,12 @@ class VaultRepository private constructor(private val app: Application) {
         val partialFile = File(vaultDir, "$id.part")
         val dataFile = File(vaultDir, "$id.enc")
         val thumbFile = File(vaultDir, "$id.thumb.enc")
-        var tempFile: File? = null
         try {
             resolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(partialFile).use { output -> CryptoManager.encrypt(input, output) }
             } ?: throw IOException("파일을 읽을 수 없습니다")
             if (!partialFile.renameTo(dataFile)) throw IOException("파일을 저장할 수 없습니다")
-            tempFile = decryptToFile(id, dataFile, tmpDir, extensionFor(mimeType, safeName))
-            val thumbnail = createThumbnail(tempFile, isVideo)
+            val thumbnail = createThumbnail(uri, isVideo)
             if (thumbnail != null) {
                 thumbFile.writeBytes(CryptoManager.encryptBytes(thumbnail))
             }
@@ -165,7 +164,7 @@ class VaultRepository private constructor(private val app: Application) {
                 id = id,
                 name = safeName,
                 mimeType = mimeType,
-                size = max(0L, dataFile.length() - IV_AND_TAG_OVERHEAD),
+                size = max(0L, dataFile.length() - FILE_OVERHEAD_BYTES),
                 addedAt = System.currentTimeMillis(),
                 isVideo = isVideo,
                 folderId = null,
@@ -183,8 +182,6 @@ class VaultRepository private constructor(private val app: Application) {
             dataFile.delete()
             thumbFile.delete()
             throw e
-        } finally {
-            tempFile?.delete()
         }
     }
 
@@ -395,20 +392,40 @@ class VaultRepository private constructor(private val app: Application) {
         return target
     }
 
-    private fun createThumbnail(file: File, isVideo: Boolean): ByteArray? {
-        val bitmap = if (isVideo) extractVideoFrame(file) else ImageUtils.decodeSampled(file, THUMBNAIL_MAX)
+    /**
+     * Builds a thumbnail straight from the original MediaStore entry while it still exists.
+     * This avoids decrypting the whole file to a temporary copy during import.
+     */
+    private fun createThumbnail(uri: Uri, isVideo: Boolean): ByteArray? {
+        val fromStore = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                app.contentResolver.loadThumbnail(uri, Size(THUMBNAIL_MAX, THUMBNAIL_MAX), null)
+            }.getOrNull()
+        } else {
+            null
+        }
+        val bitmap: Bitmap? = when {
+            fromStore != null -> fromStore
+            isVideo -> extractVideoFrame(uri)
+            else -> ImageUtils.decodeSampledFromUri(app.contentResolver, uri, THUMBNAIL_MAX)
+        }
         if (bitmap == null) return null
-        val upright = if (isVideo) bitmap else ImageUtils.applyExifRotation(file, bitmap)
+        val needsExifRotation = !isVideo && fromStore == null
+        val upright = if (needsExifRotation) {
+            ImageUtils.applyExifRotation(app.contentResolver, uri, bitmap)
+        } else {
+            bitmap
+        }
         val scaled = ImageUtils.scaleDown(upright, THUMBNAIL_MAX)
         val output = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, 80, output)
         return output.toByteArray()
     }
 
-    private fun extractVideoFrame(file: File): Bitmap? {
+    private fun extractVideoFrame(uri: Uri): Bitmap? {
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(file.absolutePath)
+            retriever.setDataSource(app, uri)
             retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 ?: retriever.getFrameAtTime()
         } catch (e: Exception) {
@@ -483,7 +500,8 @@ class VaultRepository private constructor(private val app: Application) {
 
     companion object {
         private const val THUMBNAIL_MAX = 512
-        private const val IV_AND_TAG_OVERHEAD = 12L + 16L
+        // V2 file header: magic(4) + wrapIv(12) + wrappedKey(48) + dataIv(12) + GCM tag(16)
+        private const val FILE_OVERHEAD_BYTES = 4L + 12L + 48L + 12L + 16L
         private const val MAX_FOLDER_NAME_LENGTH = 40
 
         @Volatile
