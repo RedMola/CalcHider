@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="calc_bg">#0B0E13</color>
+    <color name="calc_key_bg">#1C222D</color>
+    <color name="calc_function_bg">#2A3342</color>
+    <color name="calc_operator_bg">#FF9F0A</color>
+    <color name="calc_operator_text">#111111</color>
+    <color name="calc_text_primary">#F5F7FA</color>
+    <color name="calc_text_secondary">#8C96A8</color>
+
+    <color name="accent">#FF9F0A</color>
+    <color name="on_accent">#111111</color>
+    <color name="vault_bg">#0F131A</color>
+    <color name="vault_surface">#1A1F29</color>
+    <color name="vault_surface_high">#242B38</color>
+    <color name="vault_text_secondary">#9AA4B5</color>
+    <color name="vault_placeholder">#3D4759</color>
+    <color name="ic_launcher_background">#FF9F0A</color>
+</resources>

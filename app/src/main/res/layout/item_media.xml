@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.redmola.calchider.ui.SquareFrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@color/vault_surface"
+    android:foreground="?attr/selectableItemBackground">
+
+    <ImageView
+        android:id="@+id/thumbImage"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:padding="16dp"
+        android:scaleType="fitCenter" />
+
+    <ImageView
+        android:id="@+id/videoBadge"
+        android:layout_width="28dp"
+        android:layout_height="28dp"
+        android:layout_gravity="top|end"
+        android:layout_margin="6dp"
+        android:importantForAccessibility="no"
+        android:src="@drawable/ic_play_circle"
+        android:visibility="gone" />
+</com.redmola.calchider.ui.SquareFrameLayout>

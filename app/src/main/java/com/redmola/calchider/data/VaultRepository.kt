@@ -1,0 +1,368 @@
+package com.redmola.calchider.data
+
+import android.app.Application
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.util.LruCache
+import com.redmola.calchider.security.CryptoManager
+import com.redmola.calchider.util.ImageUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.UUID
+import kotlin.math.max
+
+/**
+ * Stores hidden media as encrypted files in app-private storage.
+ * Files: files/vault/<id>.enc and files/vault/<id>.thumb.enc. The index is encrypted too.
+ */
+class VaultRepository private constructor(private val app: Application) {
+
+    private val vaultDir = File(app.filesDir, "vault")
+    private val indexFile = File(app.filesDir, "vault_index.enc")
+    private val tmpDir = File(app.cacheDir, "vault_tmp")
+    private val indexMutex = Mutex()
+
+    private val thumbnailCache = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 1024 / 10).toInt()
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+
+    suspend fun loadItems(): List<VaultItem> = withContext(Dispatchers.IO) {
+        indexMutex.withLock { readIndex() }.sortedByDescending { it.addedAt }
+    }
+
+    suspend fun getItem(id: String): VaultItem? = withContext(Dispatchers.IO) {
+        indexMutex.withLock { readIndex().firstOrNull { it.id == id } }
+    }
+
+    suspend fun importUri(uri: Uri): Result<VaultItem> = withContext(Dispatchers.IO) {
+        runCatching { importUriInternal(uri) }
+    }
+
+    private suspend fun importUriInternal(uri: Uri): VaultItem {
+        val resolver = app.contentResolver
+        val displayName = queryDisplayName(uri)
+        val mimeType = resolver.getType(uri) ?: guessMimeType(displayName)
+            ?: throw IOException("지원하지 않는 파일 형식입니다")
+        val isVideo = mimeType.startsWith("video/")
+        if (!isVideo && !mimeType.startsWith("image/")) {
+            throw IOException("사진과 동영상만 추가할 수 있습니다")
+        }
+        val safeName = sanitizeName(displayName ?: defaultName(isVideo, mimeType))
+        val id = UUID.randomUUID().toString()
+        vaultDir.mkdirs()
+        val partialFile = File(vaultDir, "$id.part")
+        val dataFile = File(vaultDir, "$id.enc")
+        val thumbFile = File(vaultDir, "$id.thumb.enc")
+        var tempFile: File? = null
+        try {
+            resolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(partialFile).use { output -> CryptoManager.encrypt(input, output) }
+            } ?: throw IOException("파일을 읽을 수 없습니다")
+            if (!partialFile.renameTo(dataFile)) throw IOException("파일을 저장할 수 없습니다")
+            tempFile = decryptToFile(id, dataFile, tmpDir, extensionFor(mimeType, safeName))
+            val thumbnail = createThumbnail(tempFile, isVideo)
+            if (thumbnail != null) {
+                thumbFile.writeBytes(CryptoManager.encryptBytes(thumbnail))
+            }
+            val item = VaultItem(
+                id = id,
+                name = safeName,
+                mimeType = mimeType,
+                size = max(0L, dataFile.length() - IV_AND_TAG_OVERHEAD),
+                addedAt = System.currentTimeMillis(),
+                isVideo = isVideo
+            )
+            indexMutex.withLock {
+                val items = readIndex().toMutableList()
+                items.add(item)
+                writeIndex(items)
+            }
+            return item
+        } catch (e: Exception) {
+            partialFile.delete()
+            dataFile.delete()
+            thumbFile.delete()
+            throw e
+        } finally {
+            tempFile?.delete()
+        }
+    }
+
+    suspend fun loadThumbnail(id: String): Bitmap? = withContext(Dispatchers.IO) {
+        thumbnailCache.get(id)?.let { return@withContext it }
+        val thumbFile = File(vaultDir, "$id.thumb.enc")
+        if (!thumbFile.exists()) return@withContext null
+        val bitmap = runCatching {
+            val bytes = CryptoManager.decryptBytes(thumbFile.readBytes())
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }.getOrNull() ?: return@withContext null
+        thumbnailCache.put(id, bitmap)
+        bitmap
+    }
+
+    suspend fun decryptToTemp(item: VaultItem): File = withContext(Dispatchers.IO) {
+        val dataFile = File(vaultDir, "${item.id}.enc")
+        if (!dataFile.exists()) throw IOException("파일을 찾을 수 없습니다")
+        deleteTemps(item.id)
+        decryptToFile(item.id, dataFile, tmpDir, extensionFor(item.mimeType, item.name))
+    }
+
+    suspend fun delete(item: VaultItem) {
+        withContext(Dispatchers.IO) {
+            indexMutex.withLock {
+                writeIndex(readIndex().filterNot { it.id == item.id })
+            }
+            File(vaultDir, "${item.id}.enc").delete()
+            File(vaultDir, "${item.id}.thumb.enc").delete()
+            deleteTemps(item.id)
+            thumbnailCache.remove(item.id)
+        }
+    }
+
+    suspend fun exportToGallery(item: VaultItem): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val temp = decryptToTemp(item)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    exportToMediaStore(item, temp)
+                } else {
+                    exportLegacy(item, temp)
+                }
+            } finally {
+                temp.delete()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun exportLegacy(item: VaultItem, temp: File) {
+        val type = if (item.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+        val dir = File(Environment.getExternalStoragePublicDirectory(type), "CalcHider")
+        if (!dir.exists() && !dir.mkdirs()) throw IOException("저장 폴더를 만들 수 없습니다")
+        var target = File(dir, item.name)
+        var counter = 1
+        while (target.exists()) {
+            val base = item.name.substringBeforeLast('.', item.name)
+            val ext = item.name.substringAfterLast('.', "bin")
+            target = File(dir, "$base (${counter++}).$ext")
+        }
+        temp.inputStream().use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+        MediaScannerConnection.scanFile(app, arrayOf(target.absolutePath), arrayOf(item.mimeType), null)
+    }
+
+    private fun exportToMediaStore(item: VaultItem, temp: File) {
+        val resolver = app.contentResolver
+        val collection = if (item.isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val relative = if (item.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, item.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, item.mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$relative/CalcHider")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val target = resolver.insert(collection, values) ?: throw IOException("갤러리에 저장할 수 없습니다")
+        try {
+            resolver.openOutputStream(target)?.use { output ->
+                temp.inputStream().use { input -> input.copyTo(output) }
+            } ?: throw IOException("갤러리에 쓸 수 없습니다")
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(target, values, null, null)
+        } catch (e: Exception) {
+            resolver.delete(target, null, null)
+            throw e
+        }
+    }
+
+    fun cleanupTemps() {
+        tmpDir.deleteRecursively()
+    }
+
+    private fun deleteTemps(id: String) {
+        tmpDir.listFiles()?.filter { it.name.startsWith(id) }?.forEach { it.delete() }
+    }
+
+    private fun readIndex(): List<VaultItem> {
+        if (!indexFile.exists()) return emptyList()
+        return runCatching {
+            val json = String(CryptoManager.decryptBytes(indexFile.readBytes()), Charsets.UTF_8)
+            val array = JSONArray(json)
+            val items = ArrayList<VaultItem>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                items.add(
+                    VaultItem(
+                        id = obj.getString("id"),
+                        name = obj.getString("name"),
+                        mimeType = obj.getString("mime"),
+                        size = obj.optLong("size"),
+                        addedAt = obj.optLong("addedAt"),
+                        isVideo = obj.optBoolean("video")
+                    )
+                )
+            }
+            items
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writeIndex(items: List<VaultItem>) {
+        val array = JSONArray()
+        items.forEach { item ->
+            array.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("name", item.name)
+                    put("mime", item.mimeType)
+                    put("size", item.size)
+                    put("addedAt", item.addedAt)
+                    put("video", item.isVideo)
+                }
+            )
+        }
+        val bytes = CryptoManager.encryptBytes(array.toString().toByteArray(Charsets.UTF_8))
+        val temp = File(app.filesDir, "vault_index.tmp")
+        temp.writeBytes(bytes)
+        if (!temp.renameTo(indexFile)) {
+            indexFile.writeBytes(bytes)
+            temp.delete()
+        }
+    }
+
+    private fun decryptToFile(id: String, dataFile: File, targetDir: File, extension: String): File {
+        targetDir.mkdirs()
+        val target = File(targetDir, "$id$extension")
+        try {
+            FileInputStream(dataFile).use { input ->
+                FileOutputStream(target).use { output -> CryptoManager.decrypt(input, output) }
+            }
+        } catch (e: Exception) {
+            target.delete()
+            throw e
+        }
+        return target
+    }
+
+    private fun createThumbnail(file: File, isVideo: Boolean): ByteArray? {
+        val bitmap = if (isVideo) extractVideoFrame(file) else ImageUtils.decodeSampled(file, THUMBNAIL_MAX)
+        if (bitmap == null) return null
+        val upright = if (isVideo) bitmap else ImageUtils.applyExifRotation(file, bitmap)
+        val scaled = ImageUtils.scaleDown(upright, THUMBNAIL_MAX)
+        val output = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 80, output)
+        return output.toByteArray()
+    }
+
+    private fun extractVideoFrame(file: File): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime()
+        } catch (e: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (index >= 0) cursor.getString(index) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun sanitizeName(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").trim()
+        return cleaned.ifEmpty { "media" }.take(120)
+    }
+
+    private fun defaultName(isVideo: Boolean, mimeType: String): String {
+        var ext = extensionFor(mimeType, "").removePrefix(".")
+        if (ext == "bin") ext = if (isVideo) "mp4" else "jpg"
+        val prefix = if (isVideo) "video" else "photo"
+        return "${prefix}_${System.currentTimeMillis()}.$ext"
+    }
+
+    private fun guessMimeType(name: String?): String? {
+        val ext = name?.substringAfterLast('.', "")?.lowercase() ?: return null
+        return when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            "heic", "heif" -> "image/heic"
+            "mp4" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "3gp" -> "video/3gpp"
+            "mov" -> "video/quicktime"
+            "m4v" -> "video/mp4"
+            else -> null
+        }
+    }
+
+    private fun extensionFor(mimeType: String, name: String): String {
+        val fromName = name.substringAfterLast('.', "").lowercase()
+        if (fromName.length in 1..5 && fromName.all { it.isLetterOrDigit() }) return ".$fromName"
+        return when (mimeType) {
+            "image/jpeg" -> ".jpg"
+            "image/png" -> ".png"
+            "image/gif" -> ".gif"
+            "image/webp" -> ".webp"
+            "image/bmp" -> ".bmp"
+            "image/heic", "image/heif" -> ".heic"
+            "video/mp4" -> ".mp4"
+            "video/x-matroska" -> ".mkv"
+            "video/webm" -> ".webm"
+            "video/3gpp" -> ".3gp"
+            "video/quicktime" -> ".mov"
+            else -> ".bin"
+        }
+    }
+
+    companion object {
+        private const val THUMBNAIL_MAX = 512
+        private const val IV_AND_TAG_OVERHEAD = 12L + 16L
+
+        @Volatile
+        private var instance: VaultRepository? = null
+
+        fun get(context: Context): VaultRepository {
+            return instance ?: synchronized(this) {
+                instance ?: VaultRepository(context.applicationContext as Application).also { instance = it }
+            }
+        }
+    }
+}

@@ -1,0 +1,237 @@
+package com.redmola.calchider
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import com.redmola.calchider.calc.CalculatorEngine
+import com.redmola.calchider.data.PinManager
+import com.redmola.calchider.databinding.ActivityCalculatorBinding
+import com.redmola.calchider.security.VaultSession
+import com.redmola.calchider.vault.VaultActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class CalculatorActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityCalculatorBinding
+    private lateinit var pinManager: PinManager
+
+    private var input = ""
+    private var topText = ""
+    private var justEvaluated = false
+    private var hasError = false
+    private var verifyingPin = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityCalculatorBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        pinManager = PinManager(this)
+        bindKeys()
+        render()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!VaultSession.isUnlocked) {
+            input = ""
+            topText = ""
+            justEvaluated = false
+            hasError = false
+            render()
+        }
+    }
+
+    private fun bindKeys() {
+        val digitKeys = mapOf(
+            binding.btn0 to "0", binding.btn1 to "1", binding.btn2 to "2", binding.btn3 to "3",
+            binding.btn4 to "4", binding.btn5 to "5", binding.btn6 to "6", binding.btn7 to "7",
+            binding.btn8 to "8", binding.btn9 to "9", binding.btnDot to "."
+        )
+        digitKeys.forEach { (button, token) -> button.setOnClickListener { onDigit(token) } }
+        binding.btnAdd.setOnClickListener { onOperator("+") }
+        binding.btnSubtract.setOnClickListener { onOperator("-") }
+        binding.btnMultiply.setOnClickListener { onOperator("×") }
+        binding.btnDivide.setOnClickListener { onOperator("÷") }
+        binding.btnPercent.setOnClickListener { onPercent() }
+        binding.btnSign.setOnClickListener { onSign() }
+        binding.btnClear.setOnClickListener { onClear() }
+        binding.btnBackspace.setOnClickListener { onBackspace() }
+        binding.btnEquals.setOnClickListener { onEquals() }
+    }
+
+    private fun onDigit(token: String) {
+        if (verifyingPin) return
+        if (justEvaluated) {
+            input = ""
+            topText = ""
+            justEvaluated = false
+            hasError = false
+        }
+        if (input.endsWith("%")) return
+        val operatorIndex = input.indexOfLast { it in OPERATORS }
+        val lastNumber = if (operatorIndex >= 0) input.substring(operatorIndex + 1) else input
+        if (token == ".") {
+            if (lastNumber.contains('.')) return
+            if (input.isEmpty() || input.last() in OPERATORS) input += "0." else input += "."
+        } else {
+            if (lastNumber.length >= MAX_NUMBER_LENGTH) return
+            if (lastNumber == "0") {
+                input = input.dropLast(1) + token
+            } else {
+                input += token
+            }
+        }
+        updatePreview()
+        render()
+    }
+
+    private fun onOperator(operator: String) {
+        if (verifyingPin || hasError || input.isEmpty()) return
+        justEvaluated = false
+        while (input.isNotEmpty() && input.last() in OPERATORS) input = input.dropLast(1)
+        if (input.isEmpty()) {
+            render()
+            return
+        }
+        if (input.endsWith(".")) input = input.dropLast(1)
+        input += operator
+        topText = ""
+        render()
+    }
+
+    private fun onPercent() {
+        if (verifyingPin || hasError || input.isEmpty() || input.endsWith("%")) return
+        val last = input.last()
+        if (last.isDigit() || last == '.') {
+            if (justEvaluated) justEvaluated = false
+            if (last == '.') input = input.dropLast(1)
+            input += "%"
+            updatePreview()
+            render()
+        }
+    }
+
+    private fun onSign() {
+        if (verifyingPin || hasError || input.isEmpty()) return
+        if (justEvaluated) {
+            input = if (input.startsWith("-")) input.drop(1) else "-$input"
+            topText = ""
+            render()
+            return
+        }
+        var start = input.length
+        while (start > 0 && (input[start - 1].isDigit() || input[start - 1] == '.')) start--
+        if (start == input.length) return
+        val before = input.substring(0, start)
+        val number = input.substring(start)
+        input = if (before.endsWith("-") && (before.length == 1 || before[before.length - 2] in OPERATORS)) {
+            before.dropLast(1) + number
+        } else {
+            before + "-" + number
+        }
+        updatePreview()
+        render()
+    }
+
+    private fun onClear() {
+        if (verifyingPin) return
+        input = ""
+        topText = ""
+        justEvaluated = false
+        hasError = false
+        render()
+    }
+
+    private fun onBackspace() {
+        if (verifyingPin) return
+        if (justEvaluated || hasError) {
+            input = ""
+            topText = ""
+            justEvaluated = false
+            hasError = false
+            render()
+            return
+        }
+        if (input.isNotEmpty()) {
+            input = input.dropLast(1)
+            updatePreview()
+            render()
+        }
+    }
+
+    private fun onEquals() {
+        if (verifyingPin || hasError || input.isEmpty()) return
+        val expression = input
+        val isPinCandidate = expression.length in PinManager.MIN_LENGTH..PinManager.MAX_LENGTH &&
+            expression.all { it.isDigit() }
+        if (isPinCandidate && !pinManager.isDefaultPinInUse()) {
+            verifyingPin = true
+            lifecycleScope.launch {
+                val matched = withContext(Dispatchers.Default) { pinManager.verify(expression) }
+                verifyingPin = false
+                if (matched) openVault() else calculate(expression)
+            }
+            return
+        }
+        if (isPinCandidate && pinManager.verify(expression)) {
+            openVault()
+            return
+        }
+        calculate(expression)
+    }
+
+    private fun calculate(expression: String) {
+        topText = "$expression ="
+        val formatted = runCatching { CalculatorEngine.format(CalculatorEngine.evaluate(expression)) }
+            .getOrDefault(CalculatorEngine.ERROR)
+        if (formatted == CalculatorEngine.ERROR) {
+            input = ""
+            hasError = true
+        } else {
+            input = formatted
+            hasError = false
+        }
+        justEvaluated = true
+        render()
+    }
+
+    private fun openVault() {
+        VaultSession.unlock()
+        input = ""
+        topText = ""
+        justEvaluated = false
+        hasError = false
+        render()
+        startActivity(Intent(this, VaultActivity::class.java))
+    }
+
+    private fun updatePreview() {
+        val hasOperator = input.drop(1).any { it in OPERATORS || it == '%' }
+        topText = if (hasOperator) {
+            runCatching {
+                val value = CalculatorEngine.evaluate(input)
+                val formatted = CalculatorEngine.format(value)
+                if (formatted == CalculatorEngine.ERROR) "= ${getString(R.string.calc_error)}" else "= $formatted"
+            }.getOrDefault("")
+        } else {
+            ""
+        }
+    }
+
+    private fun render() {
+        binding.expressionView.text = topText
+        binding.displayView.text = when {
+            hasError -> getString(R.string.calc_error)
+            input.isEmpty() -> "0"
+            else -> input
+        }
+    }
+
+    companion object {
+        private const val OPERATORS = "+-×÷"
+        private const val MAX_NUMBER_LENGTH = 15
+    }
+}
