@@ -198,7 +198,12 @@ class VaultRepository private constructor(private val app: Application) {
                 }
             } ?: throw IOException("파일을 읽을 수 없습니다")
             if (!partialFile.renameTo(dataFile)) throw IOException("파일을 저장할 수 없습니다")
-            val thumbnail = runCatching { createThumbnail(uri, isVideo, isImage) }.getOrNull()
+            val thumbnail = try {
+                createThumbnail(uri, isVideo, isImage)
+            } catch (t: Throwable) {
+                // A thumbnail is optional. Never fail the import because of it (e.g. out of memory).
+                null
+            }
             if (thumbnail != null) {
                 thumbFile.writeBytes(CryptoManager.encryptBytes(thumbnail))
             }
@@ -219,11 +224,11 @@ class VaultRepository private constructor(private val app: Application) {
                 writeIndex(index.copy(items = index.items + stored))
             }
             return item
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             partialFile.delete()
             dataFile.delete()
             thumbFile.delete()
-            throw e
+            throw t
         }
     }
 
@@ -453,25 +458,59 @@ class VaultRepository private constructor(private val app: Application) {
             else -> ImageUtils.decodeSampledFromUri(app.contentResolver, uri, THUMBNAIL_MAX)
         }
         if (bitmap == null) return null
-        val needsExifRotation = isImage && fromStore == null
-        val upright = if (needsExifRotation) {
-            ImageUtils.applyExifRotation(app.contentResolver, uri, bitmap)
-        } else {
-            bitmap
+        var current: Bitmap = bitmap
+        try {
+            if (isImage && fromStore == null) {
+                val rotated = ImageUtils.applyExifRotation(app.contentResolver, uri, current)
+                if (rotated !== current) {
+                    current.recycle()
+                    current = rotated
+                }
+            }
+            val scaled = ImageUtils.scaleDown(current, THUMBNAIL_MAX)
+            if (scaled !== current) {
+                current.recycle()
+                current = scaled
+            }
+            val output = ByteArrayOutputStream()
+            current.compress(Bitmap.CompressFormat.JPEG, 80, output)
+            return output.toByteArray()
+        } finally {
+            runCatching { current.recycle() }
         }
-        val scaled = ImageUtils.scaleDown(upright, THUMBNAIL_MAX)
-        val output = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 80, output)
-        return output.toByteArray()
     }
 
     private fun extractVideoFrame(uri: Uri): Bitmap? {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(app, uri)
-            retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.getFrameAtTime()
-        } catch (e: Exception) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                var width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                var height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                if (rotation == 90 || rotation == 270) {
+                    val swap = width
+                    width = height
+                    height = swap
+                }
+                if (width > 0 && height > 0) {
+                    // Decode straight to thumbnail size so 4K/8K frames are never allocated in full.
+                    val scale = THUMBNAIL_MAX.toFloat() / maxOf(width, height)
+                    val targetWidth = (width * scale).toInt().coerceIn(1, THUMBNAIL_MAX)
+                    val targetHeight = (height * scale).toInt().coerceIn(1, THUMBNAIL_MAX)
+                    retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetWidth, targetHeight)
+                        ?: retriever.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetWidth, targetHeight)
+                } else {
+                    val frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime()
+                    frame?.let { ImageUtils.scaleDown(it, THUMBNAIL_MAX).also { scaled -> if (scaled !== it) it.recycle() } }
+                }
+            } else {
+                val frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime()
+                frame?.let { ImageUtils.scaleDown(it, THUMBNAIL_MAX).also { scaled -> if (scaled !== it) it.recycle() } }
+            }
+        } catch (t: Throwable) {
             null
         } finally {
             runCatching { retriever.release() }

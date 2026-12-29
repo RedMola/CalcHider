@@ -114,7 +114,7 @@ class PickerAdapter(
                     contentResolver, item.id, MediaStore.Images.Thumbnails.MINI_KIND, null
                 )
             }
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             null
         }
     }

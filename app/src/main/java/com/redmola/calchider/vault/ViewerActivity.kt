@@ -3,6 +3,7 @@ package com.redmola.calchider.vault
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
@@ -189,11 +190,7 @@ class ViewerActivity : AppCompatActivity() {
     private fun showImage(file: File) {
         imageJob = lifecycleScope.launch {
             binding.progressBar.isVisible = true
-            val bitmap = withContext(Dispatchers.IO) {
-                ImageUtils.decodeSampled(file, MAX_IMAGE_DIMENSION)?.let {
-                    ImageUtils.applyExifRotation(file, it)
-                }
-            }
+            val bitmap = withContext(Dispatchers.IO) { loadViewerBitmap(file) }
             binding.progressBar.isVisible = false
             if (bitmap == null) {
                 Toast.makeText(this@ViewerActivity, R.string.vault_load_failed, Toast.LENGTH_SHORT).show()
@@ -202,6 +199,34 @@ class ViewerActivity : AppCompatActivity() {
             }
             binding.imageView.setImageBitmap(bitmap)
             binding.imageView.isVisible = true
+        }
+    }
+
+    /**
+     * Decodes an image for the screen. If memory runs out (very large photos), retries with
+     * a smaller size instead of crashing or showing "Failed to allocate".
+     */
+    private fun loadViewerBitmap(file: File): Bitmap? {
+        val attempts = intArrayOf(viewerMaxDimension(), 1024, 640)
+        for (dimension in attempts) {
+            try {
+                val decoded = ImageUtils.decodeSampled(file, dimension) ?: return null
+                val rotated = ImageUtils.applyExifRotation(file, decoded)
+                if (rotated !== decoded) decoded.recycle()
+                return rotated
+            } catch (t: Throwable) {
+                // Try again with a smaller bitmap.
+            }
+        }
+        return null
+    }
+
+    private fun viewerMaxDimension(): Int {
+        val maxMemoryMb = (Runtime.getRuntime().maxMemory() / (1024 * 1024)).toInt()
+        return when {
+            maxMemoryMb >= 256 -> 2048
+            maxMemoryMb >= 160 -> 1536
+            else -> 1024
         }
     }
 
@@ -312,6 +337,5 @@ class ViewerActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_ITEM_ID = "item_id"
         const val EXTRA_ITEM_IDS = "item_ids"
-        private const val MAX_IMAGE_DIMENSION = 2048
     }
 }

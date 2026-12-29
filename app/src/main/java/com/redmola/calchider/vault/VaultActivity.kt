@@ -790,6 +790,7 @@ class VaultActivity : AppCompatActivity() {
             ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             ?: getString(R.string.vault_import_failed_unknown_file)
         val reason = when (error) {
+            is OutOfMemoryError -> getString(R.string.import_error_memory)
             is SecurityException -> getString(R.string.import_error_permission)
             is FileNotFoundException -> getString(R.string.import_error_not_found)
             is IOException -> error.message?.takeIf { it.isNotBlank() } ?: getString(R.string.import_error_io)
