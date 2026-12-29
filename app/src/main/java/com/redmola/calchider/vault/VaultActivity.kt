@@ -106,11 +106,13 @@ class VaultActivity : AppCompatActivity() {
         when (data.getStringExtra(PickerActivity.EXTRA_REQUEST)) {
             PickerActivity.REQUEST_FILES -> {
                 VaultSession.enterExternalFlow()
-                documentPicker.launch(arrayOf("*/*"))
+                runCatching { documentPicker.launch(arrayOf("*/*")) }
+                    .onFailure { VaultSession.exitExternalFlow() }
             }
             PickerActivity.REQUEST_FOLDER -> {
                 VaultSession.enterExternalFlow()
-                folderPicker.launch(null)
+                runCatching { folderPicker.launch(null) }
+                    .onFailure { VaultSession.exitExternalFlow() }
             }
             else -> {
                 val uris = IntentCompat.getParcelableArrayListExtra(data, PickerActivity.EXTRA_URIS, Uri::class.java).orEmpty()
@@ -275,7 +277,6 @@ class VaultActivity : AppCompatActivity() {
             }
         })
         observeImportState()
-        importPendingShare()
     }
 
     override fun onStart() {
@@ -292,6 +293,7 @@ class VaultActivity : AppCompatActivity() {
         if (VaultSession.isUnlocked) {
             applyMenuForMode()
             refreshAll()
+            importPendingShare()
         }
     }
 
@@ -1369,11 +1371,18 @@ class VaultActivity : AppCompatActivity() {
 
     /** Imports photos/videos shared from the gallery once the vault has been unlocked. */
     private fun importPendingShare() {
-        if (!VaultSession.isUnlocked || ImportCoordinator.isRunning) return
+        if (!VaultSession.isUnlocked || ImportCoordinator.isRunning || exporting) return
         val shared = PendingShare.take()
         if (shared.isEmpty()) return
         // Wait for the first layout so progress and dialogs have a window to attach to.
-        binding.root.post { importMedia(shared) }
+        binding.root.post {
+            if (ImportCoordinator.isRunning || exporting) {
+                // An import started in the meantime: keep the share for the next idle moment.
+                PendingShare.addAll(shared)
+            } else {
+                importMedia(shared)
+            }
+        }
     }
 
     private fun launchPicker() {
@@ -1520,6 +1529,8 @@ class VaultActivity : AppCompatActivity() {
         if (parts.isNotEmpty()) {
             Toast.makeText(this, parts.joinToString("\n"), Toast.LENGTH_LONG).show()
         }
+        // A share that arrived while the previous import was running can start now.
+        importPendingShare()
     }
 
     private fun requestNotificationPermissionIfNeeded() {

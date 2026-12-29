@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 
 class MediaSnifferTest {
 
@@ -78,8 +79,9 @@ class MediaSnifferTest {
         ts[188] = 0x47
         ts[1] = 0x40
         assertEquals("video/mp2t", MediaSniffer.sniffMime(ts))
-        val tsShort = bytes(0x47, 0x40, 0x11, 0x10)
-        assertEquals("video/mp2t", MediaSniffer.sniffMime(tsShort))
+        // A single sync byte is not enough (avoids false positives on files starting with 'G').
+        assertNull(MediaSniffer.sniffMime(bytes(0x47, 0x40, 0x11, 0x10)))
+        assertNull(MediaSniffer.sniffMime(bytes(0x47, 0x50, 0x11, 0x10)))
 
         // MPEG program stream: 00 00 01 BA.
         assertEquals("video/mpeg", MediaSniffer.sniffMime(bytes(0x00, 0x00, 0x01, 0xBA, 0x44)))
@@ -92,6 +94,19 @@ class MediaSnifferTest {
         )
         // "FLV" with another version byte is not recognized.
         assertNull(MediaSniffer.sniffMime("FLV\u0002\u0005".toByteArray(Charsets.ISO_8859_1)))
+    }
+
+    @Test
+    fun sniffStreamReadsHeaderAndHandlesShortInput() {
+        val jpeg = bytes(0xFF, 0xD8, 0xFF, 0xE0, 0x00)
+        assertEquals("image/jpeg", MediaSniffer.sniffStream(ByteArrayInputStream(jpeg)))
+        assertNull(MediaSniffer.sniffStream(ByteArrayInputStream(ByteArray(0))))
+        assertNull(MediaSniffer.sniffStream(ByteArrayInputStream("plain text".toByteArray())))
+        // MPEG-TS needs the sync byte 188 bytes in.
+        val ts = ByteArray(400)
+        ts[0] = 0x47
+        ts[188] = 0x47
+        assertEquals("video/mp2t", MediaSniffer.sniffStream(ByteArrayInputStream(ts)))
     }
 
     @Test

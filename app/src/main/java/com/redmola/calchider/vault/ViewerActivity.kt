@@ -231,17 +231,7 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun sniffFileMime(file: File): String? = runCatching {
-        val header = ByteArray(512)
-        val total = file.inputStream().use { input ->
-            var read = 0
-            while (read < header.size) {
-                val count = input.read(header, read, header.size - read)
-                if (count < 0) break
-                read += count
-            }
-            read
-        }
-        if (total <= 0) null else MediaSniffer.sniffMime(header.copyOf(total))
+        file.inputStream().use { input -> MediaSniffer.sniffStream(input) }
     }.getOrNull()
 
     private fun showUnsupported(messageRes: Int) {
@@ -329,10 +319,10 @@ class ViewerActivity : AppCompatActivity() {
         return runCatching { MovieDrawable.fromFile(file, ANIMATED_IMAGE_MAX) }.getOrNull()
     }
 
+    /** Decodes at up to [maxDimension] px with a software bitmap (needed by animated images). */
     @RequiresApi(Build.VERSION_CODES.P)
-    private fun decodeAnimated(file: File, maxDimension: Int): Drawable? {
-        val source = ImageDecoder.createSource(file)
-        val listener = ImageDecoder.OnHeaderDecodedListener { decoder, info, _ ->
+    private fun scaledDecoderListener(maxDimension: Int) =
+        ImageDecoder.OnHeaderDecodedListener { decoder, info, _ ->
             val width = info.size.width
             val height = info.size.height
             val longest = maxOf(width, height)
@@ -345,7 +335,11 @@ class ViewerActivity : AppCompatActivity() {
             }
             decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
         }
-        val drawable = ImageDecoder.decodeDrawable(source, listener) ?: return null
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeAnimated(file: File, maxDimension: Int): Drawable? {
+        val source = ImageDecoder.createSource(file)
+        val drawable = ImageDecoder.decodeDrawable(source, scaledDecoderListener(maxDimension)) ?: return null
         if (drawable is AnimatedImageDrawable) {
             drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
         }
@@ -382,20 +376,7 @@ class ViewerActivity : AppCompatActivity() {
     @RequiresApi(Build.VERSION_CODES.P)
     private fun decodeWithImageDecoder(file: File, maxDimension: Int): Bitmap? {
         val source = ImageDecoder.createSource(file)
-        val listener = ImageDecoder.OnHeaderDecodedListener { decoder, info, _ ->
-            val width = info.size.width
-            val height = info.size.height
-            val longest = maxOf(width, height)
-            if (longest > maxDimension && longest > 0) {
-                val ratio = maxDimension.toFloat() / longest
-                decoder.setTargetSize(
-                    (width * ratio).toInt().coerceAtLeast(1),
-                    (height * ratio).toInt().coerceAtLeast(1)
-                )
-            }
-            decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
-        }
-        return ImageDecoder.decodeBitmap(source, listener)
+        return ImageDecoder.decodeBitmap(source, scaledDecoderListener(maxDimension))
     }
 
     private fun viewerMaxDimension(): Int {
@@ -556,7 +537,11 @@ class ViewerActivity : AppCompatActivity() {
         } else {
             pendingExport = vaultItem
             VaultSession.enterExternalFlow()
-            writePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            runCatching { writePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+                .onFailure {
+                    pendingExport = null
+                    VaultSession.exitExternalFlow()
+                }
         }
     }
 

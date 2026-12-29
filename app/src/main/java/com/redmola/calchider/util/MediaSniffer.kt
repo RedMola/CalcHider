@@ -1,5 +1,6 @@
 package com.redmola.calchider.util
 
+import java.io.InputStream
 import java.util.Locale
 
 /**
@@ -8,6 +9,9 @@ import java.util.Locale
  * rename files to ".bin" or remove the extension.
  */
 object MediaSniffer {
+    /** Number of leading bytes read before sniffing (enough for MPEG-TS sync and EBML text). */
+    const val HEADER_BYTES = 512
+
     private val GENERIC_MIMES = setOf(
         "application/octet-stream",
         "application/unknown",
@@ -28,6 +32,18 @@ object MediaSniffer {
     fun isGenericMime(mimeType: String?): Boolean {
         val mime = mimeType?.trim()?.lowercase(Locale.US) ?: return true
         return mime.isEmpty() || mime in GENERIC_MIMES
+    }
+
+    /** Reads the first bytes of [input] and sniffs their type. Does not close the stream. */
+    fun sniffStream(input: InputStream): String? {
+        val header = ByteArray(HEADER_BYTES)
+        var total = 0
+        while (total < header.size) {
+            val read = input.read(header, total, header.size - total)
+            if (read < 0) break
+            total += read
+        }
+        return if (total == 0) null else sniffMime(header.copyOf(total))
     }
 
     /** Returns an image or video mime type when [header] (first bytes of a file) is recognized. */
@@ -75,9 +91,7 @@ object MediaSniffer {
             return if (text.contains("webm")) "video/webm" else "video/x-matroska"
         }
         // MPEG transport stream: 0x47 sync bytes 188 bytes apart.
-        if (header.size >= 2 && u(header, 0) == 0x47 &&
-            ((header.size > 188 && u(header, 188) == 0x47) || u(header, 1) == 0x40 || u(header, 1) == 0x50)
-        ) {
+        if (header.size > 188 && u(header, 0) == 0x47 && u(header, 188) == 0x47) {
             return "video/mp2t"
         }
         // MPEG program stream: pack start code 00 00 01 BA.

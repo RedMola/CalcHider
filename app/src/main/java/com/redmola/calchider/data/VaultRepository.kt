@@ -379,16 +379,7 @@ class VaultRepository private constructor(private val app: Application) {
 
     private fun sniffMime(uri: Uri): String? {
         return runCatching {
-            app.contentResolver.openInputStream(uri)?.use { input ->
-                val header = ByteArray(64)
-                var total = 0
-                while (total < header.size) {
-                    val read = input.read(header, total, header.size - total)
-                    if (read < 0) break
-                    total += read
-                }
-                MediaSniffer.sniffMime(header.copyOf(total))
-            }
+            app.contentResolver.openInputStream(uri)?.use { input -> MediaSniffer.sniffStream(input) }
         }.getOrNull()
     }
 

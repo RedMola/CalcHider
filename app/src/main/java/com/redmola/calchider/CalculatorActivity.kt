@@ -94,16 +94,7 @@ class CalculatorActivity : AppCompatActivity() {
         }
         // Unknown type (for example a gallery sending */*): look at the first bytes.
         val sniffed = runCatching {
-            contentResolver.openInputStream(uri)?.use { input ->
-                val header = ByteArray(64)
-                var total = 0
-                while (total < header.size) {
-                    val read = input.read(header, total, header.size - total)
-                    if (read < 0) break
-                    total += read
-                }
-                MediaSniffer.sniffMime(header.copyOf(total))
-            }
+            contentResolver.openInputStream(uri)?.use { input -> MediaSniffer.sniffStream(input) }
         }.getOrNull()
         return sniffed != null && (sniffed.startsWith("image/") || sniffed.startsWith("video/"))
     }
