@@ -5,6 +5,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Bundle
+import com.redmola.calchider.data.AppPreferences
 import com.redmola.calchider.data.VaultRepository
 import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.vault.ImportService
@@ -19,6 +20,8 @@ class CalcHiderApp : Application() {
     override fun onCreate() {
         super.onCreate()
         createImportChannel()
+        VaultSession.autoLockTimeoutMs = getSharedPreferences(AppPreferences.FILE, MODE_PRIVATE)
+            .getLong(AppPreferences.KEY_AUTO_LOCK_MS, 0L)
         appScope.launch {
             val repository = VaultRepository.get(this@CalcHiderApp)
             repository.cleanupTemps()
@@ -30,6 +33,7 @@ class CalcHiderApp : Application() {
 
             override fun onActivityStarted(activity: Activity) {
                 startedActivities++
+                VaultSession.onForeground()
             }
 
             override fun onActivityStopped(activity: Activity) {

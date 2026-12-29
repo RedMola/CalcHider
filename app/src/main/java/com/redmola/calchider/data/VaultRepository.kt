@@ -24,6 +24,7 @@ import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.util.ImageUtils
 import com.redmola.calchider.util.DuplicatePhotoFinder
 import com.redmola.calchider.util.MediaSniffer
+import com.redmola.calchider.util.SimilarPhotoFinder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -645,6 +646,93 @@ class VaultRepository private constructor(private val app: Application) {
             }.getOrNull()
         }
         duplicateIds.map { id -> ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id) }
+    }
+
+    /** Finds similar-looking gallery photos (dHash) and returns the smaller copies. */
+    suspend fun findSimilarPhotoUris(): List<Uri> = withContext(Dispatchers.IO) {
+        val entries = queryGalleryPhotos()
+        val photos = ArrayList<SimilarPhotoFinder.Photo>()
+        for (entry in entries) {
+            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, entry.id)
+            val hash = photoDHash(uri) ?: continue
+            photos.add(SimilarPhotoFinder.Photo(entry.id, hash, entry.size, entry.dateAdded))
+        }
+        SimilarPhotoFinder.findSimilar(photos).map { id ->
+            ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+        }
+    }
+
+    private data class GalleryPhoto(val id: Long, val size: Long, val dateAdded: Long)
+
+    private fun queryGalleryPhotos(): List<GalleryPhoto> {
+        val result = ArrayList<GalleryPhoto>()
+        runCatching {
+            val idCol = MediaStore.Images.Media._ID
+            val sizeCol = MediaStore.Images.Media.SIZE
+            val dateCol = MediaStore.Images.Media.DATE_ADDED
+            app.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(idCol, sizeCol, dateCol),
+                null, null, "$dateCol ASC"
+            )?.use { cursor ->
+                val idIndex = cursor.getColumnIndex(idCol)
+                val sizeIndex = cursor.getColumnIndex(sizeCol)
+                val dateIndex = cursor.getColumnIndex(dateCol)
+                if (idIndex < 0) return@use
+                while (cursor.moveToNext()) {
+                    val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else 0L
+                    val date = if (dateIndex >= 0 && !cursor.isNull(dateIndex)) cursor.getLong(dateIndex) else 0L
+                    result.add(GalleryPhoto(cursor.getLong(idIndex), size, date))
+                }
+            }
+        }
+        return result
+    }
+
+    private fun photoDHash(uri: Uri): Long? = runCatching {
+        val source = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            app.contentResolver.loadThumbnail(uri, Size(64, 64), null)
+        } else {
+            ImageUtils.decodeSampledFromUri(app.contentResolver, uri, 64)
+        } ?: return@runCatching null
+        val small = Bitmap.createScaledBitmap(source, 9, 8, true)
+        if (small !== source) source.recycle()
+        val pixels = IntArray(72)
+        small.getPixels(pixels, 0, 9, 0, 0, 9, 8)
+        small.recycle()
+        val gray = IntArray(72) { i ->
+            val color = pixels[i]
+            (299 * ((color shr 16) and 0xFF) + 587 * ((color shr 8) and 0xFF) + 114 * (color and 0xFF)) / 1000
+        }
+        SimilarPhotoFinder.dHash(gray)
+    }.getOrNull()
+
+    // endregion
+
+    // region Storage
+
+    data class StorageInfo(
+        val vaultBytes: Long,
+        val tempBytes: Long,
+        val activeCount: Int,
+        val trashedCount: Int
+    )
+
+    suspend fun getStorageInfo(slot: String = currentSlot()): StorageInfo = withContext(Dispatchers.IO) {
+        fun dirBytes(dir: File): Long =
+            if (dir.exists()) dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0L
+        val index = indexMutex.withLock { readIndex(slot) }
+        StorageInfo(
+            vaultBytes = dirBytes(vaultDir(slot)) + indexFile(slot).length(),
+            tempBytes = dirBytes(tmpDir(slot)) + dirBytes(shareDir),
+            activeCount = index.items.count { it.deletedAt == null },
+            trashedCount = index.items.count { it.deletedAt != null }
+        )
+    }
+
+    suspend fun cleanTempFiles(slot: String = currentSlot()) = withContext(Dispatchers.IO) {
+        tmpDir(slot).deleteRecursively()
+        shareDir.deleteRecursively()
     }
 
     // endregion

@@ -10,9 +10,11 @@ import android.graphics.ImageDecoder
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.MediaController
 import android.widget.Toast
@@ -57,6 +59,12 @@ class ViewerActivity : AppCompatActivity() {
     private var currentIsImage = false
     private var animatedDrawable: Animatable? = null
     private var playbackWatchdog: Job? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var playbackSpeed = 1f
+    private var gestureStartY = 0f
+    private var gestureBaseBrightness = 0.5f
+    private var gestureBaseVolume = 0
+    private var gestureChangesBrightness = false
     private var pendingExport: VaultItem? = null
 
     private val writePermission = registerForActivityResult(
@@ -92,6 +100,10 @@ class ViewerActivity : AppCompatActivity() {
         binding.viewerToolbar.setOnMenuItemClickListener { menuItem ->
             val current = item
             when (menuItem.itemId) {
+                R.id.action_speed -> {
+                    showSpeedDialog()
+                    true
+                }
                 R.id.action_favorite -> {
                     toggleFavorite()
                     true
@@ -128,6 +140,10 @@ class ViewerActivity : AppCompatActivity() {
                 stopSlideshow()
                 navigate(direction)
             }
+        }
+        binding.videoView.setOnTouchListener { _, event ->
+            handlePlaybackGesture(event)
+            false
         }
 
         val startId = intent.getStringExtra(EXTRA_ITEM_ID)
@@ -287,6 +303,7 @@ class ViewerActivity : AppCompatActivity() {
         slideshowJob = null
         playbackWatchdog?.cancel()
         playbackWatchdog = null
+        mediaPlayer = null
         currentIsImage = false
         animatedDrawable?.stop()
         animatedDrawable = null
@@ -436,8 +453,10 @@ class ViewerActivity : AppCompatActivity() {
         binding.videoView.setOnPreparedListener { player: MediaPlayer ->
             playbackWatchdog?.cancel()
             playbackWatchdog = null
+            mediaPlayer = player
             binding.progressBar.isVisible = false
             runCatching { player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT) }
+            if (playbackSpeed != 1f) applyPlaybackSpeed()
             // Resume where the user stopped last time.
             val saved = playbackPrefs.getLong(vaultItem.id, 0L)
             val duration = runCatching { player.duration }.getOrDefault(0)
@@ -455,6 +474,7 @@ class ViewerActivity : AppCompatActivity() {
             // the user can swipe or tap to another file or export this one.
             playbackWatchdog?.cancel()
             playbackWatchdog = null
+            mediaPlayer = null
             binding.videoView.isVisible = false
             showUnsupported(R.string.playback_failed, mime)
             true
@@ -467,6 +487,74 @@ class ViewerActivity : AppCompatActivity() {
             runCatching { binding.videoView.stopPlayback() }
             binding.videoView.isVisible = false
             showUnsupported(R.string.playback_failed, mime)
+        }
+    }
+
+    private fun showSpeedDialog() {
+        if (!binding.videoView.isVisible || currentIsImage) return
+        val speeds = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+        val labels = speeds.map { getString(R.string.speed_format, formatSpeed(it)) }.toTypedArray()
+        val checked = speeds.indexOfFirst { it == playbackSpeed }.coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.action_speed)
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                playbackSpeed = speeds[which]
+                applyPlaybackSpeed()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun formatSpeed(speed: Float): String =
+        if (speed == speed.toInt().toFloat()) speed.toInt().toString() else speed.toString()
+
+    private fun applyPlaybackSpeed() {
+        val player = mediaPlayer ?: return
+        runCatching {
+            val params = player.playbackParams
+            params.speed = playbackSpeed
+            params.pitch = 1f
+            player.playbackParams = params
+        }
+    }
+
+    /** Vertical drag on the video: left half changes brightness, right half changes volume. */
+    private fun handlePlaybackGesture(event: MotionEvent) {
+        if (!binding.videoView.isVisible || currentIsImage) return
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                gestureStartY = event.y
+                gestureChangesBrightness = event.x < binding.videoView.width / 2f
+                val attrs = window.attributes
+                gestureBaseBrightness = if (attrs.screenBrightness > 0f) attrs.screenBrightness else 0.5f
+                val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                gestureBaseVolume = audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val height = binding.videoView.height.coerceAtLeast(1)
+                val delta = (gestureStartY - event.y) / height
+                if (kotlin.math.abs(delta) < 0.01f) return
+                if (gestureChangesBrightness) {
+                    val value = (gestureBaseBrightness + delta).coerceIn(0.01f, 1f)
+                    window.attributes = window.attributes.apply { screenBrightness = value }
+                    Toast.makeText(
+                        this,
+                        getString(R.string.playback_brightness, (value * 100).toInt()),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+                    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val target = (gestureBaseVolume + delta * max).toInt().coerceIn(0, max)
+                    runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
+                    Toast.makeText(
+                        this,
+                        getString(R.string.playback_volume, (target * 100) / max),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         }
     }
 

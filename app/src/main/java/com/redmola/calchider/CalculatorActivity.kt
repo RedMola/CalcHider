@@ -1,8 +1,10 @@
 package com.redmola.calchider
 
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Bundle
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
@@ -17,6 +19,7 @@ import com.redmola.calchider.vault.VaultActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import java.util.Locale
 
 class CalculatorActivity : AppCompatActivity() {
@@ -37,6 +40,10 @@ class CalculatorActivity : AppCompatActivity() {
         pinManager = PinManager(this)
         bindKeys()
         render()
+        binding.displayView.setOnLongClickListener {
+            showHistory()
+            true
+        }
         handleShareIntent(intent)
     }
 
@@ -296,9 +303,62 @@ class CalculatorActivity : AppCompatActivity() {
         } else {
             input = formatted
             hasError = false
+            addHistory("$expression = $formatted")
         }
         justEvaluated = true
         render()
+    }
+
+    /** Long-press on the display opens the calculator history (kept as a cover feature). */
+    private fun addHistory(entry: String) {
+        val prefs = historyPrefs()
+        val list = loadHistory(prefs)
+        list.add(0, entry)
+        while (list.size > MAX_HISTORY) list.removeAt(list.size - 1)
+        val array = JSONArray()
+        list.forEach { array.put(it) }
+        prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
+    }
+
+    private fun historyPrefs(): SharedPreferences = getSharedPreferences(PREFS_HISTORY, MODE_PRIVATE)
+
+    private fun loadHistory(prefs: SharedPreferences = historyPrefs()): ArrayList<String> {
+        val result = ArrayList<String>()
+        runCatching {
+            val array = JSONArray(prefs.getString(KEY_HISTORY, "[]"))
+            for (index in 0 until array.length()) result.add(array.getString(index))
+        }
+        return result
+    }
+
+    private fun showHistory() {
+        if (verifyingPin) return
+        val history = loadHistory()
+        if (history.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.calc_history_title)
+                .setMessage(R.string.calc_history_empty)
+                .setPositiveButton(R.string.confirm, null)
+                .show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.calc_history_title)
+            .setItems(history.toTypedArray()) { _, which ->
+                val result = history[which].substringAfterLast("= ").trim()
+                if (result.isNotEmpty()) {
+                    input = result
+                    topText = ""
+                    justEvaluated = true
+                    hasError = false
+                    render()
+                }
+            }
+            .setNeutralButton(R.string.calc_history_clear) { _, _ ->
+                historyPrefs().edit().remove(KEY_HISTORY).apply()
+            }
+            .setNegativeButton(R.string.confirm, null)
+            .show()
     }
 
     private fun openVault(slot: String) {
@@ -336,5 +396,8 @@ class CalculatorActivity : AppCompatActivity() {
     companion object {
         private const val OPERATORS = "+-×÷"
         private const val MAX_NUMBER_LENGTH = 15
+        private const val PREFS_HISTORY = "calc_history"
+        private const val KEY_HISTORY = "entries"
+        private const val MAX_HISTORY = 20
     }
 }

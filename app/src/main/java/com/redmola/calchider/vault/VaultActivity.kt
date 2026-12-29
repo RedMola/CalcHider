@@ -36,6 +36,7 @@ import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.redmola.calchider.CalculatorActivity
 import com.redmola.calchider.R
+import com.redmola.calchider.data.AppPreferences
 import com.redmola.calchider.data.ImportCoordinator
 import com.redmola.calchider.data.MediaCategory
 import com.redmola.calchider.data.PinManager
@@ -53,6 +54,7 @@ import com.redmola.calchider.ui.FolderRow
 import com.redmola.calchider.ui.GridSpacingDecoration
 import com.redmola.calchider.ui.MediaAdapter
 import com.redmola.calchider.util.BiometricHelper
+import com.redmola.calchider.util.DisguiseManager
 import com.redmola.calchider.util.ShareHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -81,6 +83,8 @@ class VaultActivity : AppCompatActivity() {
     private var searchQuery = ""
     private var sortMode = SortMode.NEWEST
     private var gridColumns = 3
+    private var groupByDate = false
+    private var deleteOriginals = true
     private var viewingTrash = false
     private var visibleIds: List<String> = emptyList()
 
@@ -160,13 +164,17 @@ class VaultActivity : AppCompatActivity() {
     ) { VaultSession.exitExternalFlow() }
 
     private var pendingPhotoDeleteUris: List<Uri>? = null
+    private var pendingPhotoDeleteMessageRes: Int = R.string.duplicates_deleted
+    private var photoScanAction: (() -> Unit)? = null
 
     private val photoScanPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         VaultSession.exitExternalFlow()
+        val action = photoScanAction
+        photoScanAction = null
         if (hasPhotoScanAccess()) {
-            scanDuplicatePhotos()
+            action?.invoke()
         } else {
             Toast.makeText(this, R.string.permission_photo_required, Toast.LENGTH_LONG).show()
         }
@@ -179,7 +187,7 @@ class VaultActivity : AppCompatActivity() {
         val uris = pendingPhotoDeleteUris
         pendingPhotoDeleteUris = null
         if (granted && uris != null) {
-            runPhotoDeletion(uris)
+            runPhotoDeletion(uris, pendingPhotoDeleteMessageRes)
         } else if (!granted) {
             Toast.makeText(this, R.string.duplicates_delete_failed, Toast.LENGTH_SHORT).show()
         }
@@ -235,13 +243,19 @@ class VaultActivity : AppCompatActivity() {
             onClick = { item -> onItemClick(item) },
             onLongClick = { item -> onItemLongClick(item) }
         )
-        binding.recyclerView.layoutManager = GridLayoutManager(this, gridColumns)
+        val gridManager = GridLayoutManager(this, gridColumns)
+        gridManager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+            override fun getSpanSize(position: Int): Int =
+                if (adapter.isHeader(position)) gridManager.spanCount else 1
+        }
+        binding.recyclerView.layoutManager = gridManager
         binding.recyclerView.adapter = adapter
         binding.recyclerView.addItemDecoration(
             GridSpacingDecoration(resources.getDimensionPixelSize(R.dimen.grid_spacing))
         )
 
         folderAdapter = FolderAdapter(
+            repository = repository,
             onClick = { folder -> openFolder(folder) },
             onLongClick = { folder -> showFolderOptions(folder) }
         )
@@ -350,6 +364,34 @@ class VaultActivity : AppCompatActivity() {
             onRemoveDuplicatePhotos()
             true
         }
+        R.id.action_similar_photos -> {
+            onRemoveSimilarPhotos()
+            true
+        }
+        R.id.action_group_by_date -> {
+            toggleGroupByDate()
+            true
+        }
+        R.id.action_delete_originals -> {
+            toggleDeleteOriginals()
+            true
+        }
+        R.id.action_storage -> {
+            showStorageDialog()
+            true
+        }
+        R.id.action_auto_lock -> {
+            showAutoLockDialog()
+            true
+        }
+        R.id.action_disguise -> {
+            showDisguiseDialog()
+            true
+        }
+        R.id.action_sel_all -> {
+            toggleSelectAll()
+            true
+        }
         R.id.action_trash -> {
             enterTrash()
             true
@@ -403,6 +445,8 @@ class VaultActivity : AppCompatActivity() {
         val saved = prefs.getString(KEY_SORT, null)
         sortMode = runCatching { SortMode.valueOf(saved.orEmpty()) }.getOrDefault(SortMode.NEWEST)
         gridColumns = prefs.getInt(KEY_GRID_COLUMNS, 3).coerceIn(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS)
+        groupByDate = prefs.getBoolean(KEY_GROUP_BY_DATE, false)
+        deleteOriginals = prefs.getBoolean(KEY_DELETE_ORIGINALS, true)
     }
 
     private fun applyMenuForMode() {
@@ -426,6 +470,8 @@ class VaultActivity : AppCompatActivity() {
                 binding.toolbar.inflateMenu(R.menu.menu_vault)
                 setupSearch()
                 updateBiometricMenuTitle()
+                binding.toolbar.menu.findItem(R.id.action_group_by_date)?.isChecked = groupByDate
+                binding.toolbar.menu.findItem(R.id.action_delete_originals)?.isChecked = deleteOriginals
             }
         }
     }
@@ -512,10 +558,11 @@ class VaultActivity : AppCompatActivity() {
         if (!selectionMode) {
             binding.toolbar.title = when {
                 viewingTrash -> getString(R.string.trash_title)
+                searchQuery.isNotEmpty() -> getString(R.string.search_title)
                 atRoot -> getString(R.string.vault_title)
                 else -> folder?.name.orEmpty()
             }
-            binding.foldersSection.isVisible = atRoot
+            binding.foldersSection.isVisible = atRoot && searchQuery.isEmpty()
             binding.addFab.isVisible = !viewingTrash
             binding.addFab.isEnabled = !ImportCoordinator.isRunning && !exporting
         } else {
@@ -524,7 +571,10 @@ class VaultActivity : AppCompatActivity() {
         }
         if (atRoot) {
             folderAdapter.submit(
-                folders.map { f -> FolderRow(f, allItems.count { it.folderId == f.id && it.deletedAt == null }) }
+                folders.map { f ->
+                    val itemsInFolder = allItems.filter { it.folderId == f.id && it.deletedAt == null }
+                    FolderRow(f, itemsInFolder.size, itemsInFolder.maxByOrNull { it.addedAt }?.id)
+                }
             )
         }
         val activeItems = allItems.filter { if (viewingTrash) it.deletedAt != null else it.deletedAt == null }
@@ -532,15 +582,16 @@ class VaultActivity : AppCompatActivity() {
             .filter { item ->
                 if (viewingTrash) {
                     searchQuery.isEmpty() || item.name.contains(searchQuery, ignoreCase = true)
+                } else if (searchQuery.isNotEmpty()) {
+                    // Search covers the whole vault (all folders and categories).
+                    item.name.contains(searchQuery, ignoreCase = true)
                 } else {
-                    item.folderId == currentFolderId &&
-                        matchesFilter(item) &&
-                        (searchQuery.isEmpty() || item.name.contains(searchQuery, ignoreCase = true))
+                    item.folderId == currentFolderId && matchesFilter(item)
                 }
             }
             .let { list -> sortItems(list) }
         visibleIds = visible.map { it.id }
-        adapter.submit(visible)
+        adapter.submit(visible, groupByDate && !viewingTrash)
         adapter.updateSelection(selectionMode, selectedIds)
         if (!selectionMode) {
             binding.toolbar.subtitle = if (visible.isEmpty()) {
@@ -580,6 +631,10 @@ class VaultActivity : AppCompatActivity() {
             viewingTrash -> {
                 titleRes = R.string.trash_empty_title
                 hintRes = R.string.trash_empty_hint
+            }
+            searchQuery.isNotEmpty() -> {
+                titleRes = R.string.vault_empty_search
+                hintRes = R.string.vault_empty_search_hint
             }
             selectedFilter == FILTER_FAVORITE -> {
                 titleRes = R.string.vault_empty_favorite
@@ -697,6 +752,17 @@ class VaultActivity : AppCompatActivity() {
         adapter.updateSelection(false, emptySet())
         applyMenuForMode()
         renderState()
+    }
+
+    private fun toggleSelectAll() {
+        if (visibleIds.isNotEmpty() && selectedIds.containsAll(visibleIds)) {
+            exitSelection()
+            return
+        }
+        selectedIds.clear()
+        selectedIds.addAll(visibleIds)
+        binding.toolbar.title = getString(R.string.selection_count, selectedIds.size)
+        adapter.updateSelection(true, selectedIds)
     }
 
     private fun toggleSelectionFavorite() {
@@ -1247,15 +1313,47 @@ class VaultActivity : AppCompatActivity() {
 
     // region Duplicate photos
 
-    private fun onRemoveDuplicatePhotos() {
+    private fun onRemoveDuplicatePhotos() = runPhotoScan { scanDuplicatePhotos() }
+
+    private fun onRemoveSimilarPhotos() = runPhotoScan { scanSimilarPhotos() }
+
+    private fun runPhotoScan(scan: () -> Unit) {
         if (ImportCoordinator.isRunning || exporting) return
         if (!hasPhotoScanAccess()) {
+            photoScanAction = scan
             VaultSession.enterExternalFlow()
             runCatching { photoScanPermissions.launch(requiredPhotoScanPermissions()) }
-                .onFailure { VaultSession.exitExternalFlow() }
+                .onFailure {
+                    photoScanAction = null
+                    VaultSession.exitExternalFlow()
+                }
             return
         }
-        scanDuplicatePhotos()
+        scan()
+    }
+
+    private fun scanSimilarPhotos() {
+        if (exporting) return
+        exporting = true
+        renderOverlay()
+        binding.progressText.setText(R.string.similar_scanning)
+        lifecycleScope.launch {
+            val uris = withContext(Dispatchers.IO) { repository.findSimilarPhotoUris() }
+            exporting = false
+            renderOverlay()
+            if (uris.isEmpty()) {
+                Toast.makeText(this@VaultActivity, R.string.similar_none, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            MaterialAlertDialogBuilder(this@VaultActivity)
+                .setTitle(R.string.similar_delete_title)
+                .setMessage(getString(R.string.similar_delete_message, uris.size))
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.delete) { _, _ ->
+                    deletePhotos(uris, R.string.similar_deleted)
+                }
+                .show()
+        }
     }
 
     private fun requiredPhotoScanPermissions(): Array<String> = when {
@@ -1295,12 +1393,15 @@ class VaultActivity : AppCompatActivity() {
                 .setTitle(R.string.duplicates_delete_title)
                 .setMessage(getString(R.string.duplicates_delete_message, uris.size))
                 .setNegativeButton(R.string.cancel, null)
-                .setPositiveButton(R.string.delete) { _, _ -> deleteDuplicatePhotos(uris) }
+                .setPositiveButton(R.string.delete) { _, _ ->
+                    deletePhotos(uris, R.string.duplicates_deleted)
+                }
                 .show()
         }
     }
 
-    private fun deleteDuplicatePhotos(uris: List<Uri>) {
+    private fun deletePhotos(uris: List<Uri>, deletedMessageRes: Int) {
+        pendingPhotoDeleteMessageRes = deletedMessageRes
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             !isGranted(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         ) {
@@ -1313,19 +1414,115 @@ class VaultActivity : AppCompatActivity() {
                 }
             return
         }
-        runPhotoDeletion(uris)
+        runPhotoDeletion(uris, deletedMessageRes)
     }
 
-    private fun runPhotoDeletion(uris: List<Uri>) {
+    private fun runPhotoDeletion(uris: List<Uri>, deletedMessageRes: Int) {
         deleteOriginals(uris) { deleted ->
             val message = if (deleted > 0) {
-                getString(R.string.duplicates_deleted, deleted)
+                getString(deletedMessageRes, deleted)
             } else {
                 getString(R.string.duplicates_delete_failed)
             }
             Toast.makeText(this@VaultActivity, message, Toast.LENGTH_LONG).show()
         }
     }
+
+    // region Display, import and device options
+
+    private fun toggleGroupByDate() {
+        groupByDate = !groupByDate
+        getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_GROUP_BY_DATE, groupByDate).apply()
+        binding.toolbar.menu.findItem(R.id.action_group_by_date)?.isChecked = groupByDate
+        renderState()
+    }
+
+    private fun toggleDeleteOriginals() {
+        deleteOriginals = !deleteOriginals
+        getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DELETE_ORIGINALS, deleteOriginals).apply()
+        binding.toolbar.menu.findItem(R.id.action_delete_originals)?.isChecked = deleteOriginals
+        Toast.makeText(
+            this,
+            if (deleteOriginals) R.string.delete_originals_on else R.string.delete_originals_off,
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun showStorageDialog() {
+        if (exporting) return
+        exporting = true
+        renderOverlay()
+        lifecycleScope.launch {
+            val info = repository.getStorageInfo()
+            exporting = false
+            renderOverlay()
+            val message = getString(
+                R.string.storage_message,
+                formatBytes(info.vaultBytes),
+                info.activeCount,
+                info.trashedCount,
+                formatBytes(info.tempBytes)
+            )
+            MaterialAlertDialogBuilder(this@VaultActivity)
+                .setTitle(R.string.storage_title)
+                .setMessage(message)
+                .setNeutralButton(R.string.storage_clean) { _, _ ->
+                    lifecycleScope.launch {
+                        repository.cleanTempFiles()
+                        Toast.makeText(this@VaultActivity, R.string.storage_cleaned, Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setPositiveButton(R.string.confirm, null)
+                .show()
+        }
+    }
+
+    private fun showAutoLockDialog() {
+        val minutes = intArrayOf(0, 1, 5, 10, 30)
+        val labels = minutes.map {
+            if (it == 0) getString(R.string.autolock_immediate) else getString(R.string.autolock_minutes, it)
+        }.toTypedArray()
+        val appPrefs = getSharedPreferences(AppPreferences.FILE, Context.MODE_PRIVATE)
+        val currentMs = appPrefs.getLong(AppPreferences.KEY_AUTO_LOCK_MS, 0L)
+        val checked = minutes.indexOf((currentMs / 60_000L).toInt()).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.action_auto_lock)
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                val value = minutes[which] * 60_000L
+                appPrefs.edit().putLong(AppPreferences.KEY_AUTO_LOCK_MS, value).apply()
+                VaultSession.autoLockTimeoutMs = value
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showDisguiseDialog() {
+        val profiles = listOf(
+            DisguiseManager.PROFILE_CALCULATOR,
+            DisguiseManager.PROFILE_NOTES,
+            DisguiseManager.PROFILE_CLOCK
+        )
+        val labels = arrayOf(
+            getString(R.string.disguise_calculator),
+            getString(R.string.disguise_notes),
+            getString(R.string.disguise_clock)
+        )
+        val checked = profiles.indexOf(DisguiseManager.current(this)).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.disguise_title)
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                DisguiseManager.apply(this, profiles[which])
+                Toast.makeText(this, R.string.disguise_changed, Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    // endregion
 
     // endregion
 
@@ -1604,7 +1801,7 @@ class VaultActivity : AppCompatActivity() {
         lifecycleScope.launch {
             if (overwriteIds.isNotEmpty()) repository.deleteItems(overwriteIds)
             runCatching {
-                ImportService.start(this@VaultActivity, ArrayList(uris), folderId, slot, skipped)
+                ImportService.start(this@VaultActivity, ArrayList(uris), folderId, slot, skipped, deleteOriginals)
             }.onFailure {
                 Toast.makeText(this@VaultActivity, R.string.vault_import_failed, Toast.LENGTH_SHORT).show()
             }
@@ -1956,6 +2153,8 @@ class VaultActivity : AppCompatActivity() {
         private const val PREFS_UI = "vault_ui"
         private const val KEY_SORT = "sort"
         private const val KEY_GRID_COLUMNS = "grid_columns"
+        private const val KEY_GROUP_BY_DATE = "group_by_date"
+        private const val KEY_DELETE_ORIGINALS = "delete_originals"
         private const val MIN_GRID_COLUMNS = 2
         private const val MAX_GRID_COLUMNS = 5
         private const val TAG_CUSTOM_CHIP = "custom_category_chip"

@@ -52,6 +52,7 @@ class ImportService : Service() {
         val folderId = intent.getStringExtra(EXTRA_FOLDER_ID)
         val slot = intent.getStringExtra(EXTRA_SLOT) ?: VaultSession.SLOT_MAIN
         val skipped = intent.getIntExtra(EXTRA_SKIPPED, 0)
+        val deleteOriginals = intent.getBooleanExtra(EXTRA_DELETE_ORIGINALS, true)
         if (uris.isEmpty()) {
             stopSelf()
             return START_NOT_STICKY
@@ -63,7 +64,7 @@ class ImportService : Service() {
         }
         scope.launch {
             try {
-                runImport(uris, folderId, slot, skipped)
+                runImport(uris, folderId, slot, skipped, deleteOriginals)
             } catch (t: Throwable) {
                 val failure = ImportCoordinator.Completion(
                     imported = 0,
@@ -84,7 +85,7 @@ class ImportService : Service() {
         return START_NOT_STICKY
     }
 
-    private suspend fun runImport(uris: List<Uri>, folderId: String?, slot: String, skipped: Int) {
+    private suspend fun runImport(uris: List<Uri>, folderId: String?, slot: String, skipped: Int, deleteOriginals: Boolean) {
         val repository = VaultRepository.get(this)
         val total = uris.size
         var success = 0
@@ -117,24 +118,26 @@ class ImportService : Service() {
         // those URIs are handed back to the vault screen (or the notification tap).
         var deleted = 0
         val pending = ArrayList<Uri>()
-        val safUris = importedUris.filter { runCatching { DocumentsContract.isDocumentUri(this, it) }.getOrDefault(false) }
-        for (uri in safUris) {
-            val ok = runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }.getOrDefault(false)
-            if (ok) deleted++
-        }
-        val mediaUris = importedUris.filterNot { it in safUris }
-        if (mediaUris.isNotEmpty()) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                pending.addAll(mediaUris)
-            } else {
-                for (uri in mediaUris) {
-                    try {
-                        val rows = contentResolver.delete(uri, null, null)
-                        if (rows > 0) deleted++
-                    } catch (e: RecoverableSecurityException) {
-                        pending.add(uri)
-                    } catch (e: Exception) {
-                        // Not allowed to delete this file: the original stays in the gallery.
+        if (deleteOriginals) {
+            val safUris = importedUris.filter { runCatching { DocumentsContract.isDocumentUri(this, it) }.getOrDefault(false) }
+            for (uri in safUris) {
+                val ok = runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }.getOrDefault(false)
+                if (ok) deleted++
+            }
+            val mediaUris = importedUris.filterNot { it in safUris }
+            if (mediaUris.isNotEmpty()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    pending.addAll(mediaUris)
+                } else {
+                    for (uri in mediaUris) {
+                        try {
+                            val rows = contentResolver.delete(uri, null, null)
+                            if (rows > 0) deleted++
+                        } catch (e: RecoverableSecurityException) {
+                            pending.add(uri)
+                        } catch (e: Exception) {
+                            // Not allowed to delete this file: the original stays in the gallery.
+                        }
                     }
                 }
             }
@@ -232,17 +235,26 @@ class ImportService : Service() {
         private const val EXTRA_FOLDER_ID = "folder_id"
         private const val EXTRA_SLOT = "slot"
         private const val EXTRA_SKIPPED = "skipped"
+        private const val EXTRA_DELETE_ORIGINALS = "delete_originals"
         const val CHANNEL_ID = "import_progress"
         private const val NOTIFICATION_ID = 1001
         private const val NOTIFY_INTERVAL_MS = 300L
 
-        fun start(context: Context, uris: ArrayList<Uri>, folderId: String?, slot: String, skipped: Int) {
+        fun start(
+            context: Context,
+            uris: ArrayList<Uri>,
+            folderId: String?,
+            slot: String,
+            skipped: Int,
+            deleteOriginals: Boolean = true
+        ) {
             val intent = Intent(context, ImportService::class.java)
                 .setAction(ACTION_START)
                 .putParcelableArrayListExtra(EXTRA_URIS, uris)
                 .putExtra(EXTRA_FOLDER_ID, folderId)
                 .putExtra(EXTRA_SLOT, slot)
                 .putExtra(EXTRA_SKIPPED, skipped)
+                .putExtra(EXTRA_DELETE_ORIGINALS, deleteOriginals)
             ContextCompat.startForegroundService(context, intent)
         }
     }
