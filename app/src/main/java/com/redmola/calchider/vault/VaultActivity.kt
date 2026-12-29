@@ -267,6 +267,7 @@ class VaultActivity : AppCompatActivity() {
             }
         })
         observeImportState()
+        importPendingShare()
     }
 
     override fun onStart() {
@@ -1354,6 +1355,15 @@ class VaultActivity : AppCompatActivity() {
     // endregion
 
     // region Picker and import
+
+    /** Imports photos/videos shared from the gallery once the vault has been unlocked. */
+    private fun importPendingShare() {
+        if (!VaultSession.isUnlocked || ImportCoordinator.isRunning) return
+        val shared = PendingShare.take()
+        if (shared.isEmpty()) return
+        // Wait for the first layout so progress and dialogs have a window to attach to.
+        binding.root.post { importMedia(shared) }
+    }
 
     private fun launchPicker() {
         if (ImportCoordinator.isRunning || exporting) return

@@ -1,18 +1,23 @@
 package com.redmola.calchider
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
 import com.redmola.calchider.calc.CalculatorEngine
 import com.redmola.calchider.data.PinManager
 import com.redmola.calchider.databinding.ActivityCalculatorBinding
 import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.util.BiometricHelper
+import com.redmola.calchider.util.MediaSniffer
+import com.redmola.calchider.vault.PendingShare
 import com.redmola.calchider.vault.VaultActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 class CalculatorActivity : AppCompatActivity() {
 
@@ -32,6 +37,75 @@ class CalculatorActivity : AppCompatActivity() {
         pinManager = PinManager(this)
         bindKeys()
         render()
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    /**
+     * Photos/videos shared from the gallery with ACTION_SEND / ACTION_SEND_MULTIPLE are kept
+     * as pending media and imported as soon as the vault is unlocked. While the vault is
+     * locked the screen stays a plain calculator.
+     */
+    private fun handleShareIntent(source: Intent) {
+        val shared = extractSharedUris(source)
+        if (shared.isEmpty()) return
+        // Replace the intent so a configuration change or recreation does not add them twice.
+        setIntent(Intent(this, CalculatorActivity::class.java))
+        PendingShare.addAll(shared)
+        if (VaultSession.isUnlocked) {
+            startActivity(Intent(this, VaultActivity::class.java))
+        }
+    }
+
+    private fun extractSharedUris(source: Intent): List<Uri> {
+        val action = source.action ?: return emptyList()
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return emptyList()
+        val candidates = LinkedHashSet<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            IntentCompat.getParcelableExtra(source, Intent.EXTRA_STREAM, Uri::class.java)
+                ?.let { candidates.add(it) }
+        } else {
+            IntentCompat.getParcelableArrayListExtra(source, Intent.EXTRA_STREAM, Uri::class.java)
+                ?.filterNotNull()
+                ?.let { candidates.addAll(it) }
+        }
+        // Some apps put the shared files only in ClipData.
+        if (candidates.isEmpty()) {
+            val clip = source.clipData
+            if (clip != null) {
+                for (index in 0 until clip.itemCount) {
+                    clip.getItemAt(index)?.uri?.let { candidates.add(it) }
+                }
+            }
+        }
+        return candidates.filter { uri -> isShareableMedia(uri) }
+    }
+
+    private fun isShareableMedia(uri: Uri): Boolean {
+        val declared = runCatching { contentResolver.getType(uri) }
+            .getOrNull()?.trim()?.lowercase(Locale.US)
+        if (declared != null && declared.isNotEmpty() && !MediaSniffer.isGenericMime(declared)) {
+            return declared.startsWith("image/") || declared.startsWith("video/")
+        }
+        // Unknown type (for example a gallery sending */*): look at the first bytes.
+        val sniffed = runCatching {
+            contentResolver.openInputStream(uri)?.use { input ->
+                val header = ByteArray(64)
+                var total = 0
+                while (total < header.size) {
+                    val read = input.read(header, total, header.size - total)
+                    if (read < 0) break
+                    total += read
+                }
+                MediaSniffer.sniffMime(header.copyOf(total))
+            }
+        }.getOrNull()
+        return sniffed != null && (sniffed.startsWith("image/") || sniffed.startsWith("video/"))
     }
 
     override fun onResume() {
