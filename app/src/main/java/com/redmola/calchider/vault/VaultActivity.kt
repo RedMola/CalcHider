@@ -122,6 +122,7 @@ class VaultActivity : AppCompatActivity() {
     private val documentPicker = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
+        VaultSession.exitExternalFlow()
         if (uris.isNotEmpty()) {
             uris.forEach { uri ->
                 runCatching {
@@ -135,6 +136,7 @@ class VaultActivity : AppCompatActivity() {
     private val folderPicker = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
+        VaultSession.exitExternalFlow()
         if (treeUri != null) {
             runCatching {
                 contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -146,19 +148,21 @@ class VaultActivity : AppCompatActivity() {
     private val mediaPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        VaultSession.exitExternalFlow()
         if (hasMediaAccess()) openPickerScreen()
         else Toast.makeText(this, R.string.permission_media_required, Toast.LENGTH_LONG).show()
     }
 
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { }
+    ) { VaultSession.exitExternalFlow() }
 
     private var pendingPhotoDeleteUris: List<Uri>? = null
 
     private val photoScanPermissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        VaultSession.exitExternalFlow()
         if (hasPhotoScanAccess()) {
             scanDuplicatePhotos()
         } else {
@@ -169,6 +173,7 @@ class VaultActivity : AppCompatActivity() {
     private val legacyWritePermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        VaultSession.exitExternalFlow()
         val uris = pendingPhotoDeleteUris
         pendingPhotoDeleteUris = null
         if (granted && uris != null) {
@@ -181,6 +186,7 @@ class VaultActivity : AppCompatActivity() {
     private val backupCreate = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
+        VaultSession.exitExternalFlow()
         val password = pendingBackupPassword
         pendingBackupPassword = null
         if (uri != null && password != null) startBackup(uri, password)
@@ -189,12 +195,14 @@ class VaultActivity : AppCompatActivity() {
     private val restoreOpen = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
+        VaultSession.exitExternalFlow()
         if (uri != null) onRestoreFilePicked(uri)
     }
 
     private val deleteSender = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        VaultSession.exitExternalFlow()
         if (deleteBatchMode) {
             val approved = if (result.resultCode == Activity.RESULT_OK) deleteTotal else 0
             finishDeletion(deleteSuccess + approved)
@@ -277,7 +285,10 @@ class VaultActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        VaultSession.exitExternalFlow()
+        // Do not reset the external-flow guard here: a picker launched from a result
+        // callback (e.g. in-app picker -> system file picker) resumes this activity just
+        // before the external app comes to the foreground, and resetting it here locked
+        // the vault while the file manager was open. Each launcher callback resets it.
         if (VaultSession.isUnlocked) {
             applyMenuForMode()
             refreshAll()
@@ -1669,6 +1680,7 @@ class VaultActivity : AppCompatActivity() {
             deleteSender.launch(IntentSenderRequest.Builder(sender).build())
             true
         } catch (e: Exception) {
+            VaultSession.exitExternalFlow()
             false
         }
     }

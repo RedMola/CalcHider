@@ -61,6 +61,7 @@ class ViewerActivity : AppCompatActivity() {
     private val writePermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        VaultSession.exitExternalFlow()
         val target = pendingExport
         pendingExport = null
         if (granted && target != null) {
@@ -148,7 +149,8 @@ class ViewerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        VaultSession.exitExternalFlow()
+        // The external-flow guard is reset in the permission launcher callback, not here:
+        // onResume can run while a system screen is about to come to the foreground.
         if (currentIsImage) animatedDrawable?.start()
         if (slideshow && currentIsImage) scheduleSlideshow()
     }
