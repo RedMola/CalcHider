@@ -154,6 +154,30 @@ class VaultActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { }
 
+    private var pendingScreenshotUris: List<Uri>? = null
+
+    private val screenshotPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (hasScreenshotAccess()) {
+            scanScreenshots()
+        } else {
+            Toast.makeText(this, R.string.permission_screenshot_required, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val legacyWritePermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val uris = pendingScreenshotUris
+        pendingScreenshotUris = null
+        if (granted && uris != null) {
+            runScreenshotDeletion(uris)
+        } else if (!granted) {
+            Toast.makeText(this, R.string.screenshots_delete_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private val backupCreate = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
@@ -306,6 +330,10 @@ class VaultActivity : AppCompatActivity() {
         R.id.action_restore -> {
             VaultSession.enterExternalFlow()
             runCatching { restoreOpen.launch(arrayOf("*/*")) }.onFailure { VaultSession.exitExternalFlow() }
+            true
+        }
+        R.id.action_clear_screenshots -> {
+            onClearScreenshots()
             true
         }
         R.id.action_trash -> {
@@ -1199,6 +1227,84 @@ class VaultActivity : AppCompatActivity() {
                 }
             }
             .show()
+    }
+
+    // endregion
+
+    // region Screenshot cleaner
+
+    private fun onClearScreenshots() {
+        if (ImportCoordinator.isRunning || exporting) return
+        if (!hasScreenshotAccess()) {
+            VaultSession.enterExternalFlow()
+            runCatching { screenshotPermissions.launch(requiredScreenshotPermissions()) }
+                .onFailure { VaultSession.exitExternalFlow() }
+            return
+        }
+        scanScreenshots()
+    }
+
+    private fun requiredScreenshotPermissions(): Array<String> = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        )
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES
+        )
+        else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+
+    private fun hasScreenshotAccess(): Boolean = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+            isGranted(Manifest.permission.READ_MEDIA_IMAGES) ||
+                isGranted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+            isGranted(Manifest.permission.READ_MEDIA_IMAGES)
+        else -> isGranted(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+
+    private fun scanScreenshots() {
+        lifecycleScope.launch {
+            val uris = repository.findScreenshotUris()
+            if (uris.isEmpty()) {
+                Toast.makeText(this@VaultActivity, R.string.screenshots_none, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            MaterialAlertDialogBuilder(this@VaultActivity)
+                .setTitle(R.string.screenshots_delete_title)
+                .setMessage(getString(R.string.screenshots_delete_message, uris.size))
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.delete) { _, _ -> deleteScreenshots(uris) }
+                .show()
+        }
+    }
+
+    private fun deleteScreenshots(uris: List<Uri>) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            !isGranted(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        ) {
+            pendingScreenshotUris = uris
+            VaultSession.enterExternalFlow()
+            runCatching { legacyWritePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+                .onFailure {
+                    pendingScreenshotUris = null
+                    VaultSession.exitExternalFlow()
+                }
+            return
+        }
+        runScreenshotDeletion(uris)
+    }
+
+    private fun runScreenshotDeletion(uris: List<Uri>) {
+        deleteOriginals(uris) { deleted ->
+            val message = if (deleted > 0) {
+                getString(R.string.screenshots_deleted, deleted)
+            } else {
+                getString(R.string.screenshots_delete_failed)
+            }
+            Toast.makeText(this@VaultActivity, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     // endregion

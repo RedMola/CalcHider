@@ -47,6 +47,10 @@
         android:title="@string/action_restore"
         app:showAsAction="never" />
     <item
+        android:id="@+id/action_clear_screenshots"
+        android:title="@string/action_clear_screenshots"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_trash"
         android:title="@string/action_trash"
         app:showAsAction="never" />
