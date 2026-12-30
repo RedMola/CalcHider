@@ -55,7 +55,9 @@ object VaultSession {
     }
 
     fun onForeground() {
-        timer.onForeground()
+        val now = SystemClock.elapsedRealtime()
+        timer.onForeground(now)
+        if (!timer.isUnlocked(now)) vaultSlot = SLOT_MAIN
     }
 
     fun onAllActivitiesStopped() {

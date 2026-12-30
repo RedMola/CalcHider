@@ -209,6 +209,7 @@
     <string name="disguise_notes">메모</string>
     <string name="disguise_clock">시계</string>
     <string name="disguise_changed">런처 아이콘을 바꿨습니다. 잠시 후 홈 화면에 반영됩니다.</string>
+    <string name="disguise_failed">런처 아이콘을 바꾸지 못했습니다</string>
     <string name="search_title">검색 결과</string>
     <string name="vault_empty_search">검색 결과가 없습니다</string>
     <string name="vault_empty_search_hint">다른 이름으로 검색해 보세요</string>

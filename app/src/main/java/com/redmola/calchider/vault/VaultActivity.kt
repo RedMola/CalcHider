@@ -1515,8 +1515,12 @@ class VaultActivity : AppCompatActivity() {
             .setTitle(R.string.disguise_title)
             .setSingleChoiceItems(labels, checked) { dialog, which ->
                 dialog.dismiss()
-                DisguiseManager.apply(this, profiles[which])
-                Toast.makeText(this, R.string.disguise_changed, Toast.LENGTH_LONG).show()
+                val applied = DisguiseManager.apply(this, profiles[which])
+                Toast.makeText(
+                    this,
+                    if (applied) R.string.disguise_changed else R.string.disguise_failed,
+                    Toast.LENGTH_LONG
+                ).show()
             }
             .setNegativeButton(R.string.cancel, null)
             .show()

@@ -52,10 +52,10 @@ class SimilarPhotoFinderTest {
 
     @Test
     fun thresholdIsRespected() {
-        // 0b1010 differs from 0b0000 in 2 bits.
+        // The two hashes differ in 2 bits.
         val photos = listOf(
-            photo(id = 1, hash = 0b1010L, size = 100),
-            photo(id = 2, hash = 0b0000L, size = 200)
+            photo(id = 1, hash = highBits or 0b1010L, size = 100),
+            photo(id = 2, hash = highBits, size = 200)
         )
         assertTrue(SimilarPhotoFinder.findSimilar(photos, threshold = 1).isEmpty())
         assertEquals(listOf(1L), SimilarPhotoFinder.findSimilar(photos, threshold = 2))
@@ -64,6 +64,16 @@ class SimilarPhotoFinderTest {
     @Test
     fun singlePhotosAndEmptyInputProduceNothing() {
         assertTrue(SimilarPhotoFinder.findSimilar(emptyList()).isEmpty())
-        assertTrue(SimilarPhotoFinder.findSimilar(listOf(photo(1, 5L, 10))).isEmpty())
+        assertTrue(SimilarPhotoFinder.findSimilar(listOf(photo(1, highBits, 10))).isEmpty())
+    }
+
+    @Test
+    fun flatImagesWithConstantHashesAreNeverGrouped() {
+        val photos = listOf(
+            photo(id = 1, hash = 0L, size = 100),
+            photo(id = 2, hash = 0L, size = 500),
+            photo(id = 3, hash = -1L, size = 200)
+        )
+        assertTrue(SimilarPhotoFinder.findSimilar(photos).isEmpty())
     }
 }

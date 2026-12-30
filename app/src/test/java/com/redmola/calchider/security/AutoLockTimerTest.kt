@@ -27,13 +27,23 @@ class AutoLockTimerTest {
     }
 
     @Test
-    fun returningToTheForegroundCancelsTheDeadline() {
+    fun returningToTheForegroundBeforeTheDeadlineCancelsTheTimer() {
         val timer = AutoLockTimer()
         timer.timeoutMs = 60_000L
         timer.unlock()
         timer.onBackground(10_000L)
-        timer.onForeground()
+        timer.onForeground(20_000L)
         assertTrue(timer.isUnlocked(500_000L))
+    }
+
+    @Test
+    fun returningToTheForegroundAfterTheDeadlineLocksTheVault() {
+        val timer = AutoLockTimer()
+        timer.timeoutMs = 60_000L
+        timer.unlock()
+        timer.onBackground(10_000L)
+        timer.onForeground(70_000L)
+        assertFalse(timer.isUnlocked(70_000L))
     }
 
     @Test

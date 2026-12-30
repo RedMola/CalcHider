@@ -8,6 +8,7 @@ package com.redmola.calchider.util
 object SimilarPhotoFinder {
     /** Two 64-bit hashes at or below this Hamming distance count as the same picture. */
     const val DEFAULT_THRESHOLD = 4
+    private const val MIN_DETAIL_BITS = 4
 
     data class Photo(val id: Long, val hash: Long, val size: Long, val dateAdded: Long)
 
@@ -29,12 +30,19 @@ object SimilarPhotoFinder {
 
     fun hamming(a: Long, b: Long): Int = java.lang.Long.bitCount(a xor b)
 
+    /** Flat or single-colour images give a nearly constant hash; never group or delete them. */
+    private fun isDistinctive(hash: Long): Boolean {
+        val bits = java.lang.Long.bitCount(hash)
+        return bits in MIN_DETAIL_BITS..(64 - MIN_DETAIL_BITS)
+    }
+
     /** Returns ids of photos that should be removed (smaller copies of a similar photo). */
     fun findSimilar(photos: List<Photo>, threshold: Int = DEFAULT_THRESHOLD): List<Long> {
         val ordered = photos.sortedWith(compareBy<Photo> { it.dateAdded }.thenBy { it.id })
         class Cluster(val repHash: Long, var keeper: Photo, val members: MutableList<Photo> = ArrayList())
         val clusters = ArrayList<Cluster>()
         for (photo in ordered) {
+            if (!isDistinctive(photo.hash)) continue
             val cluster = clusters.firstOrNull { hamming(it.repHash, photo.hash) <= threshold }
             if (cluster == null) {
                 clusters.add(Cluster(photo.hash, photo, arrayListOf(photo)))

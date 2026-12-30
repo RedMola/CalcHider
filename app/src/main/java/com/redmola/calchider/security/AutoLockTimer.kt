@@ -31,9 +31,16 @@ class AutoLockTimer {
         }
     }
 
-    /** An activity became visible again: cancel any pending deadline. */
-    fun onForeground() {
-        deadlineMs = 0L
+    /**
+     * An activity became visible again. If the grace period already ran out while the app
+     * was in the background, lock now; otherwise cancel the pending deadline.
+     */
+    fun onForeground(nowMs: Long) {
+        if (deadlineMs > 0L && nowMs >= deadlineMs) {
+            lock()
+        } else {
+            deadlineMs = 0L
+        }
     }
 
     fun isUnlocked(nowMs: Long): Boolean {

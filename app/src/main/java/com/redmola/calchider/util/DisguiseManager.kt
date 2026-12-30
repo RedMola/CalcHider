@@ -22,24 +22,41 @@ object DisguiseManager {
         return if (PROFILES.any { it.first == saved }) saved ?: PROFILE_CALCULATOR else PROFILE_CALCULATOR
     }
 
-    /** Enables the alias for [profile] first, then disables the others, without killing the app. */
-    fun apply(context: Context, profile: String) {
+    /**
+     * Enables the alias for [profile] first and only then disables the others, without
+     * killing the app. If the chosen alias cannot be enabled, the other aliases are left
+     * untouched so the app never ends up without a launcher icon. Returns false on failure.
+     */
+    fun apply(context: Context, profile: String): Boolean {
         val chosen = if (PROFILES.any { it.first == profile }) profile else PROFILE_CALCULATOR
         val manager = context.packageManager
-        for ((key, alias) in PROFILES) {
-            val state = if (key == chosen) {
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-            } else {
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        val chosenAlias = PROFILES.first { it.first == chosen }.second
+        val enabled = runCatching {
+            val component = ComponentName(context, chosenAlias)
+            if (manager.getComponentEnabledSetting(component) != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                manager.setComponentEnabledSetting(
+                    component,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP
+                )
             }
+        }.isSuccess
+        if (!enabled) return false
+        for ((key, alias) in PROFILES) {
+            if (key == chosen) continue
             runCatching {
                 val component = ComponentName(context, alias)
-                if (manager.getComponentEnabledSetting(component) != state) {
-                    manager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
+                if (manager.getComponentEnabledSetting(component) != PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                    manager.setComponentEnabledSetting(
+                        component,
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                    )
                 }
             }
         }
         prefs(context).edit().putString(AppPreferences.KEY_DISGUISE, chosen).apply()
+        return true
     }
 
     private fun prefs(context: Context) =
