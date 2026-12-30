@@ -341,7 +341,7 @@ class ViewerActivity : AppCompatActivity() {
                 }
                 else -> {
                     stopSlideshow()
-                    showUnsupported(R.string.vault_load_failed, mime)
+                    showUnsupported(R.string.viewer_image_failed, mime)
                     return@launch
                 }
             }

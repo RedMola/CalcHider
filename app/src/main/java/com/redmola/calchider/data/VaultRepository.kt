@@ -372,7 +372,7 @@ class VaultRepository private constructor(private val app: Application) {
         val isVideo = finalMime.startsWith("video/")
         val isImage = finalMime.startsWith("image/")
         var safeName = sanitizeName(displayName ?: defaultName(isVideo, isImage, finalMime))
-        if (isImage || isVideo) {
+        if (isImage || isVideo || finalMime.startsWith("audio/")) {
             safeName = MediaSniffer.ensureMediaExtension(safeName, finalMime)
         }
         return SourceMeta(safeName, declaredSize, finalMime, isVideo, isImage)
