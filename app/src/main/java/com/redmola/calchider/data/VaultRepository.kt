@@ -20,6 +20,7 @@ import androidx.core.content.FileProvider
 import com.redmola.calchider.security.BackupCodec
 import com.redmola.calchider.security.CryptoManager
 import com.redmola.calchider.security.VaultCodec
+import com.redmola.calchider.security.VaultRandomReader
 import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.util.ImageUtils
 import com.redmola.calchider.util.DuplicatePhotoFinder
@@ -473,6 +474,17 @@ class VaultRepository private constructor(private val app: Application) {
         if (!dataFile.exists()) throw IOException("파일을 찾을 수 없습니다")
         deleteTemps(slot, item.id)
         decryptToFile(slot, item.id, dataFile, tmpDir(slot), extensionFor(item.mimeType, item.name))
+    }
+
+    /**
+     * Opens a V3 vault file for random-access streaming, so media can play and seek without
+     * decrypting and copying the whole file first. Returns null for legacy (V1/V2) files or
+     * when the stored data is missing or unreadable.
+     */
+    fun openStreamReader(item: VaultItem, slot: String = currentSlot()): VaultRandomReader? {
+        val dataFile = File(vaultDir(slot), "${item.id}.enc")
+        if (!dataFile.exists()) return null
+        return runCatching { CryptoManager.openRandomReader(dataFile) }.getOrNull()
     }
 
     suspend fun delete(item: VaultItem) {

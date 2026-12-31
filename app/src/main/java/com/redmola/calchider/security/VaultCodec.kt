@@ -33,7 +33,7 @@ object VaultCodec {
 
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val KEY_ALGORITHM = "AES"
-    private val MAGIC_V3 = byteArrayOf('C'.code.toByte(), 'H'.code.toByte(), 'V'.code.toByte(), '3'.code.toByte())
+    internal val MAGIC_V3 = byteArrayOf('C'.code.toByte(), 'H'.code.toByte(), 'V'.code.toByte(), '3'.code.toByte())
     private val MAGIC_V2 = byteArrayOf('C'.code.toByte(), 'H'.code.toByte(), 'V'.code.toByte(), '2'.code.toByte())
     private val random = SecureRandom()
 
@@ -199,7 +199,7 @@ object VaultCodec {
         }
     }
 
-    private fun chunkNonce(baseIv: ByteArray, counter: Long): ByteArray {
+    internal fun chunkNonce(baseIv: ByteArray, counter: Long): ByteArray {
         val nonce = baseIv.copyOf()
         for (i in 0 until 8) {
             val value = ((counter ushr ((7 - i) * 8)) and 0xFFL).toInt()

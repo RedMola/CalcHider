@@ -74,6 +74,9 @@ object CryptoManager {
         VaultCodec.decrypt(input, output, keyBox)
     }
 
+    /** Opens a V3 vault file for random-access streaming without making a temp copy. */
+    fun openRandomReader(file: java.io.File): VaultRandomReader = VaultRandomReader(file, keyBox)
+
     fun encryptBytes(plain: ByteArray): ByteArray {
         val output = ByteArrayOutputStream(plain.size + 128)
         encrypt(ByteArrayInputStream(plain), output)

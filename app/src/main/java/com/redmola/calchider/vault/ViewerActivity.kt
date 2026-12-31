@@ -11,6 +11,7 @@ import android.graphics.drawable.Animatable
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.media.AudioManager
+import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
@@ -30,6 +31,7 @@ import com.redmola.calchider.R
 import com.redmola.calchider.data.VaultItem
 import com.redmola.calchider.data.VaultRepository
 import com.redmola.calchider.databinding.ActivityViewerBinding
+import com.redmola.calchider.security.VaultRandomReader
 import com.redmola.calchider.security.VaultSession
 import com.redmola.calchider.ui.MovieDrawable
 import com.redmola.calchider.util.ImageUtils
@@ -60,6 +62,7 @@ class ViewerActivity : AppCompatActivity() {
     private var animatedDrawable: Animatable? = null
     private var playbackWatchdog: Job? = null
     private var mediaPlayer: MediaPlayer? = null
+    private var mediaController: MediaController? = null
     private var playbackSpeed = 1f
     private var gestureStartY = 0f
     private var gestureBaseBrightness = 0.5f
@@ -143,7 +146,7 @@ class ViewerActivity : AppCompatActivity() {
         }
         binding.videoView.setOnTouchListener { _, event ->
             handlePlaybackGesture(event)
-            false
+            true
         }
 
         val startId = intent.getStringExtra(EXTRA_ITEM_ID)
@@ -216,38 +219,86 @@ class ViewerActivity : AppCompatActivity() {
             item = found
             binding.viewerToolbar.title = found.name
             updateFavoriteMenu(found)
-            val file = runCatching { repository.decryptToTemp(found) }.getOrNull()
-            if (file == null) {
-                stopSlideshow()
-                showUnsupported(R.string.vault_load_failed, found.mimeType)
-                return@launch
-            }
-            tempFile = file
-            // Trust the file contents over the stored type: files moved from other apps
-            // may carry a wrong or missing extension/mime. Older imports also may not
-            // have been sniffed, so this makes them open without re-importing.
-            val actualMime = withContext(Dispatchers.IO) { sniffFileMime(file) }
             val storedMime = found.mimeType.lowercase(Locale.US)
-            val effectiveMime = actualMime ?: when {
-                found.isVideo -> "video/*"
-                storedMime.startsWith("image/") || storedMime.startsWith("video/") ||
-                    storedMime.startsWith("audio/") -> storedMime
-                else -> null
-            }
-            val playableFile = withContext(Dispatchers.IO) { renameTempForMime(file, actualMime) }
-            when {
-                effectiveMime == null -> {
-                    stopSlideshow()
-                    showUnsupported(R.string.viewer_unsupported, actualMime ?: storedMime)
+            // New (V3) files can be read at any byte position: video and audio play straight
+            // from the encrypted file, instead of decrypting a full temp copy first.
+            val streamReader = withContext(Dispatchers.IO) { repository.openStreamReader(found) }
+            if (streamReader != null) {
+                var handedOff = false
+                try {
+                    val actualMime = withContext(Dispatchers.IO) { sniffReaderMime(streamReader) }
+                    val effectiveMime = resolveMime(actualMime, storedMime, found)
+                    when {
+                        effectiveMime == null -> {
+                            stopSlideshow()
+                            showUnsupported(R.string.viewer_unsupported, actualMime ?: storedMime)
+                        }
+                        effectiveMime.startsWith("image/") -> openDecrypted(found, effectiveMime, actualMime)
+                        else -> {
+                            stopSlideshow()
+                            handedOff = true
+                            showPlayback(found, effectiveMime, VaultMediaDataSource(streamReader), null)
+                        }
+                    }
+                } finally {
+                    if (!handedOff) runCatching { streamReader.close() }
                 }
-                effectiveMime.startsWith("image/") -> showImage(playableFile, effectiveMime)
-                else -> {
-                    stopSlideshow()
-                    showPlayback(playableFile, found, effectiveMime)
-                }
+            } else {
+                // Older V1/V2 vault files are encrypted as one piece and must be fully
+                // decrypted before they can be read, so fall back to a temp copy.
+                openDecrypted(found, null, null)
             }
         }
     }
+
+    /** Decrypts the item to a temp file and shows it (images, and legacy V1/V2 files). */
+    private suspend fun openDecrypted(found: VaultItem, knownMime: String?, knownActualMime: String?) {
+        val file = runCatching { repository.decryptToTemp(found) }.getOrNull()
+        if (file == null) {
+            stopSlideshow()
+            showUnsupported(R.string.vault_load_failed, found.mimeType)
+            return
+        }
+        tempFile = file
+        // Trust the file contents over the stored type: files moved from other apps
+        // may carry a wrong or missing extension/mime. Older imports also may not
+        // have been sniffed, so this makes them open without re-importing.
+        val actualMime = knownActualMime ?: withContext(Dispatchers.IO) { sniffFileMime(file) }
+        val storedMime = found.mimeType.lowercase(Locale.US)
+        val effectiveMime = knownMime ?: resolveMime(actualMime, storedMime, found)
+        val playableFile = withContext(Dispatchers.IO) { renameTempForMime(file, actualMime) }
+        when {
+            effectiveMime == null -> {
+                stopSlideshow()
+                showUnsupported(R.string.viewer_unsupported, actualMime ?: storedMime)
+            }
+            effectiveMime.startsWith("image/") -> showImage(playableFile, effectiveMime)
+            else -> {
+                stopSlideshow()
+                showPlayback(found, effectiveMime, null, playableFile)
+            }
+        }
+    }
+
+    private fun resolveMime(actualMime: String?, storedMime: String, found: VaultItem): String? =
+        actualMime ?: when {
+            found.isVideo -> "video/*"
+            storedMime.startsWith("image/") || storedMime.startsWith("video/") ||
+                storedMime.startsWith("audio/") -> storedMime
+            else -> null
+        }
+
+    /** Sniffs the real type from the first bytes read out of the encrypted file. */
+    private fun sniffReaderMime(reader: VaultRandomReader): String? = runCatching {
+        val header = ByteArray(MediaSniffer.HEADER_BYTES)
+        var total = 0
+        while (total < header.size) {
+            val read = reader.read(total.toLong(), header, total, header.size - total)
+            if (read <= 0) break
+            total += read
+        }
+        if (total == 0) null else MediaSniffer.sniffMime(header.copyOf(total))
+    }.getOrNull()
 
     private fun sniffFileMime(file: File): String? = runCatching {
         file.inputStream().use { input -> MediaSniffer.sniffStream(input) }
@@ -304,6 +355,7 @@ class ViewerActivity : AppCompatActivity() {
         playbackWatchdog?.cancel()
         playbackWatchdog = null
         mediaPlayer = null
+        mediaController = null
         currentIsImage = false
         animatedDrawable?.stop()
         animatedDrawable = null
@@ -441,15 +493,24 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
-    /** Plays videos and audio files through VideoView (audio plays with a black picture). */
-    private fun showPlayback(file: File, vaultItem: VaultItem, mime: String) {
+    /**
+     * Plays videos and audio files through VaultPlayerView (audio plays with a black picture).
+     * With a [source], the player reads straight from the encrypted vault file; otherwise it
+     * plays the decrypted [tempSource] file.
+     */
+    private fun showPlayback(
+        vaultItem: VaultItem,
+        mime: String,
+        source: MediaDataSource?,
+        tempSource: File?
+    ) {
         currentIsImage = false
         binding.imageView.isVisible = false
         binding.videoView.isVisible = true
         val controller = MediaController(this)
         controller.setAnchorView(binding.videoView)
         binding.videoView.setMediaController(controller)
-        binding.videoView.setVideoPath(file.absolutePath)
+        mediaController = controller
         binding.videoView.setOnPreparedListener { player: MediaPlayer ->
             playbackWatchdog?.cancel()
             playbackWatchdog = null
@@ -487,6 +548,11 @@ class ViewerActivity : AppCompatActivity() {
             runCatching { binding.videoView.stopPlayback() }
             binding.videoView.isVisible = false
             showUnsupported(R.string.playback_failed, mime)
+        }
+        if (source != null) {
+            binding.videoView.setDataSource(source)
+        } else if (tempSource != null) {
+            binding.videoView.setVideoPath(tempSource.absolutePath)
         }
     }
 
@@ -531,6 +597,7 @@ class ViewerActivity : AppCompatActivity() {
                 val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 gestureBaseVolume = audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
             }
+            MotionEvent.ACTION_UP -> mediaController?.show(3000)
             MotionEvent.ACTION_MOVE -> {
                 val height = binding.videoView.height.coerceAtLeast(1)
                 val delta = (gestureStartY - event.y) / height
@@ -562,8 +629,8 @@ class ViewerActivity : AppCompatActivity() {
         val current = item ?: return
         if (!current.isVideo) return
         runCatching {
-            val position = binding.videoView.currentPosition
-            val duration = binding.videoView.duration
+            val position = binding.videoView.getCurrentPosition()
+            val duration = binding.videoView.getDuration()
             if (position > 0) {
                 if (duration > 0 && position >= duration - 2000) {
                     playbackPrefs.edit().remove(current.id).apply()
