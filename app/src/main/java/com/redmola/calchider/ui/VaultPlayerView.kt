@@ -136,6 +136,20 @@ class VaultPlayerView @JvmOverloads constructor(
         dataSource = null
     }
 
+    /** Size of the video being shown (0 while audio-only or before the first frame). */
+    fun videoWidthPx(): Int =
+        player?.let { runCatching { it.videoWidth }.getOrDefault(0) } ?: 0
+
+    fun videoHeightPx(): Int =
+        player?.let { runCatching { it.videoHeight }.getOrDefault(0) } ?: 0
+
+    /** True when the drawing surface is ready and can receive video frames. */
+    fun hasSurface(): Boolean = surfaceReady && surfaceView.holder.surface?.isValid == true
+
+    /** Current playback speed of the player (1.0 by default). */
+    val currentPlaybackSpeed: Float
+        get() = player?.let { runCatching { it.playbackParams.speed }.getOrDefault(1f) } ?: 1f
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceReady = true
         player?.let { attachDisplay(it) }
@@ -152,6 +166,11 @@ class VaultPlayerView @JvmOverloads constructor(
         super.onDetachedFromWindow()
         controller?.hide()
         releasePlayer()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) controller?.hide()
     }
 
     // MediaPlayerControl

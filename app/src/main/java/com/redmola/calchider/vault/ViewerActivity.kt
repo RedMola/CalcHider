@@ -183,17 +183,25 @@ class ViewerActivity : AppCompatActivity() {
             slideshowJob = null
             animatedDrawable?.stop()
             binding.videoView.pause()
+            mediaController?.hide()
         }
     }
 
+    override fun onPause() {
+        // Hide the floating playback controls before the activity window goes away.
+        mediaController?.hide()
+        super.onPause()
+    }
+
     override fun onDestroy() {
-        super.onDestroy()
+        // Release the player and hide the controller window before the activity window goes.
         loadJob?.cancel()
         imageJob?.cancel()
         slideshowJob?.cancel()
         if (::binding.isInitialized) binding.videoView.stopPlayback()
         tempFile?.delete()
         tempFile = null
+        super.onDestroy()
     }
 
     private fun showAt(index: Int) {
@@ -525,7 +533,7 @@ class ViewerActivity : AppCompatActivity() {
                 runCatching { binding.videoView.seekTo(saved.toInt()) }
             }
             binding.videoView.start()
-            controller.show(0)
+            controller.show(3000)
         }
         binding.videoView.setOnCompletionListener {
             playbackPrefs.edit().remove(vaultItem.id).apply()
